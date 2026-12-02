@@ -20,5 +20,5 @@ class TranslationAdapter(ABC):
 
 class TTSAdapter(ABC):
     @abstractmethod
-    def synthesize(self, text: str, output_path: Path) -> Path:
+    async def synthesize(self, text: str, output_path: Path) -> Path:
         ...

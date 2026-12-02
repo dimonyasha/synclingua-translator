@@ -61,12 +61,13 @@ class FasterWhisperASR(ASRAdapter):
             beam_size=5,
             vad_filter=True,
             vad_parameters=dict(
-                threshold=0.35,                # Снижаем порог (было 0.5), чтобы ловить тихую речь
+                threshold=0.7,                 # Строже к тому, что считать речью: отсекает фоновый шум и музыку
                 min_speech_duration_ms=150,    # Разрешаем короткие реплики (было 250)
-                min_silence_duration_ms=500,   # Пауза 0.5 сек для завершения фразы
-                speech_pad_ms=200              # Добавляем по 200 мс по краям, чтобы не обрезать начало/конец слов
+                min_silence_duration_ms=500,   # Минимум 500 мс тишины, чтобы считать сегмент завершённым
+                speech_pad_ms=200              # Добавляем по 200 мс контекста вокруг речи
             ),
-            condition_on_previous_text=False,
+            no_speech_threshold=0.6,           # Если модель не уверена, что это речь — пропускаем
+            condition_on_previous_text=False,  # Отключаем "залипание" на предыдущем тексте (повторы)
         )
 
     def transcribe(self, audio_path: Path) -> list[Segment]:

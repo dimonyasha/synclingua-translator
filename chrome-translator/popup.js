@@ -28,6 +28,11 @@ const cloudVerifySsl = document.getElementById('cloud-verify-ssl');
 const subtitleOnly = document.getElementById('subtitle-only');
 const glossaryText = document.getElementById('glossary-text');
 const downloadSrtBtn = document.getElementById('download-srt');
+const ttsEngineSelect = document.getElementById('tts-engine');
+const xttsWarning = document.getElementById('xtts-warning');
+const uploadBtn = document.getElementById('upload-voice-btn');
+const uploadInput = document.getElementById('upload-voice-input');
+const XTTS_WARNING_DEFAULT = xttsWarning.textContent;
 
 const STATUS_TEXT = {
   idle: 'Выключено', starting: 'Запуск…', running: 'Работает: слушаю вкладку',
@@ -41,6 +46,7 @@ function render(state = { active: false, status: 'idle', detail: '', tabId: null
   stopBtn.disabled = !state.active; 
   
   statusEl.className = state.status === 'error' ? 'error' : '';
+  statusEl.dataset.state = state.active ? 'on' : 'off'; // <--- ДОБАВИТЬ ВОТ ЭТУ СТРОКУ
   
   if (state.active && !isCurrentTab) {
     statusEl.textContent = 'Работает на другой вкладке';
@@ -51,7 +57,12 @@ function render(state = { active: false, status: 'idle', detail: '', tabId: null
 }
 
 // --- Восстановление настроек ---
-chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'chunkSeconds', 'keepAlive', 'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl', 'subtitleOnly', 'autoFallback', 'glossary'], (res) => {
+chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'chunkSeconds', 'keepAlive', 'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl', 'subtitleOnly', 'autoFallback', 'glossary', 'ttsEngine', 'xttsVoice', 'voice'], (res) => {
+  const savedEngine = res.ttsEngine ?? 'piper';
+  document.getElementById('tts-engine').value = savedEngine;
+  if (res.voice && [...voiceSelect.options].some((o) => o.value === res.voice)) voiceSelect.value = res.voice;
+  updateTtsBlock(savedEngine);
+  // Небольшая задержка, чтобы DOM успел прогрузиться */
   autoFallback.checked = res.autoFallback ?? false;
   transVol.value = res.transVol ?? 100;
   origVol.value = res.origVol ?? 100;
@@ -92,6 +103,32 @@ function sendVolumeSettings() {
   chrome.storage.local.set({ transVol: t, origVol: o });
   chrome.runtime.sendMessage({ target: 'background', type: 'set-volume', transVol: t / 100, origVol: o / 100 });
 }
+
+// Возвращает промис: когда он выполнен, список голосов уже загружен
+function updateTtsBlock(engine) {
+  const piperBlock = document.getElementById('piper-voice-block');
+  const xttsBlock = document.getElementById('voice-block');
+  const xttsWarning = document.getElementById('xtts-warning');
+  const isXtts = engine === 'xtts';
+
+  piperBlock.style.display = isXtts ? 'none' : 'block';
+  xttsBlock.style.display = isXtts ? 'block' : 'none';
+  xttsWarning.textContent = XTTS_WARNING_DEFAULT;
+  xttsWarning.style.display = isXtts ? 'block' : 'none';
+
+  return isXtts ? loadVoices('xtts') : Promise.resolve();
+}
+
+ttsEngineSelect.addEventListener('change', async () => {
+  const engine = ttsEngineSelect.value;
+  await chrome.storage.local.set({ ttsEngine: engine });
+  await updateTtsBlock(engine); // ждём загрузки голосов, иначе уйдёт устаревший голос
+
+  const voice = engine === 'xtts' ? xttsVoiceSelect.value : voiceSelect.value;
+  chrome.runtime.sendMessage({
+    target: 'background', type: 'set-tts-engine', engine, voice
+  });
+});
 
 transVol.addEventListener('input', sendVolumeSettings);
 origVol.addEventListener('input', sendVolumeSettings);
@@ -155,55 +192,91 @@ downloadSrtBtn.addEventListener('click', () => {
 // --- Голоса XTTS/F5 ---
 const SERVER_HTTP = 'http://127.0.0.1:8000';
 
-async function loadVoices() {
+let voicesReq = 0;
+
+async function loadVoices(engine = 'xtts') {
+  if (engine !== 'xtts') return;
+  const my = ++voicesReq;
+  const stale = () => my !== voicesReq; // пришёл более новый запрос
   const piperBlock = document.getElementById('piper-voice-block');
+  const xttsBlock = document.getElementById('voice-block');
   try {
-    const res = await fetch(`${SERVER_HTTP}/voices`, { cache: 'no-store' });
+    const res = await fetch(`${SERVER_HTTP}/voices?engine=xtts`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const info = await res.json();
+    if (stale()) return;
 
-    // Если движок XTTS или F5 — показываем блок XTTS, скрываем Piper
-    if (info.engine === 'xtts' || info.engine === 'f5') {
-      if (!info.voices?.length) {
-        voiceBlock.hidden = true;
-        return;
-      }
+    if (info.engine === 'xtts' && info.voices?.length) {
       xttsVoiceSelect.replaceChildren(...info.voices.map((v) => new Option(v.label, v.file)));
       const { xttsVoice } = await chrome.storage.local.get('xttsVoice');
+      if (stale()) return;
       const files = info.voices.map((v) => v.file);
       xttsVoiceSelect.value = files.includes(xttsVoice) ? xttsVoice : info.voice;
-      voiceBlock.hidden = false;
-      if (piperBlock) piperBlock.hidden = true;
+      xttsBlock.style.display = 'block';
+      piperBlock.style.display = 'none';
       return;
     }
 
-    // Если движок Piper — показываем блок Piper, скрываем XTTS
-    if (info.engine === 'piper') {
-      voiceBlock.hidden = true;
-      if (piperBlock) {
-        piperBlock.hidden = false;
-        // Восстанавливаем выбранный голос
-        const { voice } = await chrome.storage.local.get('voice');
-        voiceSelect.value = voice ?? 'male_1';
-      }
-      return;
-    }
-
-    // Неизвестный движок — прячем оба
-    voiceBlock.hidden = true;
-    if (piperBlock) piperBlock.hidden = true;
+    // Сервер вернул piper или пустой список: XTTS на сервере не загружен
+    xttsBlock.style.display = 'none';
+    piperBlock.style.display = 'block';
+    xttsWarning.textContent = '⚠️ XTTS не загружен на сервере (TTS_ENGINE != xtts или нет GPU).';
+    xttsWarning.style.display = 'block';
   } catch {
-    voiceBlock.hidden = true;
-    if (piperBlock) piperBlock.hidden = true;
+    if (stale()) return;
+    // Сервер недоступен: остаёмся в блоке XTTS, чтобы интерфейс не противоречил выбранному движку
+    const { xttsVoice } = await chrome.storage.local.get('xttsVoice');
+    if (stale()) return;
+    if (xttsVoice && ![...xttsVoiceSelect.options].some((o) => o.value === xttsVoice)) {
+      xttsVoiceSelect.append(new Option(xttsVoice, xttsVoice));
+    }
+    if (xttsVoice) xttsVoiceSelect.value = xttsVoice;
+    xttsBlock.style.display = 'block';
+    piperBlock.style.display = 'none';
+    xttsWarning.textContent = '⚠️ Сервер недоступен: список голосов не загружен. Запустите server.py.';
+    xttsWarning.style.display = 'block';
   }
 }
 
+uploadBtn.addEventListener('click', () => uploadInput.click());
+
+uploadInput.addEventListener('change', async () => {
+  const file = uploadInput.files?.[0];
+  if (!file) return;
+
+  uploadBtn.disabled = true;
+  uploadBtn.textContent = 'Загрузка…';
+
+  try {
+    const fd = new FormData();
+    fd.append('file', file);
+    const res = await fetch(`${SERVER_HTTP}/upload_voice`, { method: 'POST', body: fd });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const data = await res.json();
+
+    // Добавляем в селект и выбираем
+    xttsVoiceSelect.append(new Option(data.label, data.file, true, true));
+    await chrome.storage.local.set({ xttsVoice: data.file });
+
+    chrome.runtime.sendMessage({ 
+      target: 'background', type: 'set-voice', voice: data.file 
+    });
+  } catch (e) {
+    alert('Не удалось загрузить голос: ' + e.message);
+  } finally {
+    uploadBtn.disabled = false;
+    uploadBtn.textContent = '📁 Загрузить свой образец (3–15 сек)';
+    uploadInput.value = '';
+  }
+});
+
 xttsVoiceSelect.addEventListener('change', () => {
-  chrome.runtime.sendMessage({
-    target: 'background', 
-    type: 'set-voice', 
-    voice: xttsVoiceSelect.value
-  }).catch(() => {});
+  const voice = xttsVoiceSelect.value;
+  chrome.storage.local.set({ xttsVoice: voice });
+  chrome.runtime.sendMessage({ target: 'background', type: 'set-voice', voice });
 });
 
 // Старый селект для Piper (можно оставить, он всё равно скрыт)
@@ -268,8 +341,6 @@ glossaryText.addEventListener('input', () => {
     chrome.storage.local.set({ glossary: glossaryText.value });
     chrome.runtime.sendMessage({ target: 'background', type: 'set-glossary', value: glossaryText.value });
 });
-
-loadVoices();
 
 // Слушаем сообщение о падении облака
 chrome.runtime.onMessage.addListener((msg) => {

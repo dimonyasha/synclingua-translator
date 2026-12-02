@@ -22,15 +22,26 @@ from urllib.parse import urlparse
 from adapters.openai_translation import OpenAITranslationAdapter, TranslationError
 from adapters.fallback_translation import FallbackTranslationAdapter
 import os
+import truststore
+import certifi
+import ssl
 import sys
 import logging
 import configparser
 import secrets
-from fastapi import Request, HTTPException
+import shutil
+import uuid
+import subprocess
+import logging
+
+from transformers import logging as hf_logging
+hf_logging.set_verbosity_error()
+
+from fastapi import UploadFile, File, Request, HTTPException
 
 # Приветственное сообщение с донатом
 print("=" * 60)
-print("SyncLingua Server v1.5.1")
+print("SyncLingua Server v1.6.0")
 print("Проект работает полностью локально. Спасибо, что вы с нами!")
 print("Поддержать разработку: https://boosty.to/dimonyasha")
 print("=" * 60)
@@ -40,9 +51,6 @@ log = logging.getLogger("server")
 # Настраиваем кодировку
 if sys.stdout and sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     sys.stdout.reconfigure(encoding='utf-8')
-
-# Указываем Piper, где искать данные eSpeak NG в собранном .exe
-import shutil
 
 if getattr(sys, 'frozen', False):
     _source_espeak = None
@@ -107,6 +115,12 @@ import re
 
 # Отключаем проверку SSL для HuggingFace (чтобы антивирус не мешал скачиванию моделей)
 os.environ["HF_HUB_DISABLE_SSL_VERIFY"] = "1"
+os.environ['REQUESTS_CA_BUNDLE'] = certifi.where()
+os.environ['SSL_CERT_FILE'] = certifi.where()
+os.environ['SSL_CERT_DIR'] = os.path.dirname(certifi.where())
+
+ssl._create_default_https_context = lambda: ssl.create_default_context(cafile=certifi.where())
+truststore.inject_into_ssl()
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -119,9 +133,6 @@ from adapters.ollama_translation import OllamaTranslationAdapter
 
 log = logging.getLogger("server")
 
-TTS_ENGINE = os.getenv("TTS_ENGINE", "piper").lower()
-XTTS_DEVICE = os.getenv("XTTS_DEVICE", "auto")
-
 # ---------------------------------------------------------------- настройки
 DEFAULT_SAMPLE_RATE = int(os.getenv("SAMPLE_RATE", "16000"))
 CHUNK_SECONDS = 3.0
@@ -131,9 +142,16 @@ MAX_QUEUE = 3
 config = configparser.ConfigParser()
 if os.path.exists("config.ini"):
     config.read("config.ini", encoding="utf-8")
-    if "Settings" in config and "asr_model" in config["Settings"]:
-        os.environ["ASR_MODEL"] = config["Settings"]["asr_model"]
-        print(f"[Config] Загружена модель ASR из конфига: {os.environ['ASR_MODEL']}")
+    if "Settings" in config:
+        if "asr_model" in config["Settings"]:
+            os.environ["ASR_MODEL"] = config["Settings"]["asr_model"]
+            print(f"[Config] Загружена модель ASR из конфига: {os.environ['ASR_MODEL']}")
+        if "tts_engine" in config["Settings"]:
+            os.environ["TTS_ENGINE"] = config["Settings"]["tts_engine"]
+            print(f"[Config] Загружен TTS движок из конфига: {os.environ['TTS_ENGINE']}")
+
+TTS_ENGINE = os.getenv("TTS_ENGINE", "piper").lower()
+XTTS_DEVICE = os.getenv("XTTS_DEVICE", "auto")
 ASR_MODEL = os.getenv("ASR_MODEL", "small")
 ASR_DEVICE = os.getenv("ASR_DEVICE", "auto")
 SAMPLE_WIDTH = 2  # PCM16 = 2 байта на сэмпл
@@ -151,25 +169,28 @@ def _app_dir() -> Path:
 VOICES_DIR = Path(os.getenv("VOICES_DIR", _app_dir() / "voices"))
 XTTS_DEFAULT_VOICE = os.getenv("XTTS_VOICE", "reference.wav")
 
-def build_tts():
-    if TTS_ENGINE == "xtts":
-        from adapters.xtts import XTTSAdapter
-        # ОСТАВЛЕНО КАК ЕСТЬ ДЛЯ ЛИЧНОГО ТЕСТИРОВАНИЯ
-        return XTTSAdapter(...)
-    elif TTS_ENGINE == "f5":
-        from adapters.f5_tts import F5TTSAdapter
-        return F5TTSAdapter(voices_dir=VOICES_DIR, default_voice="reference_f5.wav", device=XTTS_DEVICE)
-    elif TTS_ENGINE == "piper":
-        from adapters import EdgeTTSAdapter 
-        return EdgeTTSAdapter(voice_type="male_1")
-    raise ValueError(f"Неизвестный TTS_ENGINE={TTS_ENGINE!r}")
+def build_edge_tts():
+    from adapters.edge_tts import EdgeTTSAdapter
+    return EdgeTTSAdapter()
+
+def build_piper_tts():
+    from adapters.tts import PiperTTSAdapter
+    return PiperTTSAdapter(voice_type="male_1")
+
+def build_xtts_tts():
+    from adapters.xtts import XTTSAdapter
+    return XTTSAdapter(
+        voices_dir=VOICES_DIR,
+        default_voice=XTTS_DEFAULT_VOICE,
+        device=XTTS_DEVICE,
+    )
 
 def build_shared_models():
     from adapters import FasterWhisperASR
-    # Загружаем только тяжелые модели (ASR и TTS), которые можно шарить
     asr = FasterWhisperASR(model_size=ASR_MODEL, device=ASR_DEVICE)
-    tts = build_tts()
-    return asr, tts
+    piper = build_piper_tts()
+    return asr, piper
+
 
 
 def translate_pcm(pipeline, pcm, sample_rate, channels, subtitle_only: bool) -> tuple[bytes | None, str]:
@@ -308,8 +329,7 @@ class SentenceJoiner:
 
 # ---------------------------------------------------------------- сессия
 class Session:
-    def __init__(self, ws: WebSocket, pipeline: TranslationPipeline,
-                 executor: ThreadPoolExecutor, warmup_executor: ThreadPoolExecutor) -> None:
+    def __init__(self, ws, pipeline, executor, warmup_executor, piper_tts, edge_tts, xtts_tts=None) -> None:
         self.warmup_executor = warmup_executor # <-- ДОБАВИТЬ
         self._warmup_task = None # <-- ДОБАВИТЬ
         self._tr_disabled = False        
@@ -329,6 +349,15 @@ class Session:
         self.glossary = ""
         self.joiner = SentenceJoiner()
         self.context_history = []  # Здесь будем хранить последние фразы
+        self.piper_tts = piper_tts
+        self.edge_tts = edge_tts    
+        self.xtts_tts = xtts_tts
+        self.tts_engine = "piper"
+        self.current_tts = pipeline._tts  # это Piper по умолчанию
+        # --- ПРЕДОХРАНИТЕЛЬ ДЛЯ EDGE TTS ---
+        self.edge_failures = 0
+        self.edge_cooldown_until = 0.0
+        # ------------------------------------
 
     async def send(self, payload: dict) -> None:
         async with self._send_lock:
@@ -342,7 +371,7 @@ class Session:
         await self.send({"type": "error", "seq": seq, "message": message})
 
     async def _on_set_voice(self, voice: object) -> None:
-        tts = getattr(self.pipeline, "_tts", None)
+        tts = self.current_tts
         if not hasattr(tts, "change_voice"):
             await self.send_error("Текущий TTS-движок не поддерживает смену голоса")
             return
@@ -475,6 +504,28 @@ class Session:
             await self.send({"type": "info", "message": f"Subtitle only: {self.subtitle_only}"})
         elif mtype in ("set-voice", "set-xtts-voice"):
             await self._on_set_voice(data.get("voice"))
+        elif mtype == "set-tts-engine":
+            engine = data.get("engine", "piper")
+            voice = data.get("voice")
+            if engine == "edge":
+                self.tts_engine = "edge"
+                self.current_tts = self.edge_tts  # <--- Берем из сессии
+                if voice:
+                    self.current_tts.change_voice(voice)
+            elif engine == "xtts":
+                if not self.xtts_tts:
+                    await self.send_error("XTTS не загружен на сервере")
+                    return
+                self.tts_engine = "xtts"
+                self.current_tts = self.xtts_tts
+                if voice:
+                    self.current_tts.change_voice(voice)            
+            else:
+                self.tts_engine = "piper"
+                self.current_tts = self.piper_tts # <--- Тоже берем из сессии
+                if voice:
+                    self.current_tts.change_voice(voice)
+            await self.send({"type": "info", "message": f"TTS engine set to {engine}"})
         elif mtype == "flush":
             await self._flush()
         elif mtype == "reset":
@@ -530,7 +581,15 @@ class Session:
             if not self.asr_queue.full():
                 self.asr_queue.put_nowait(job)
             else:
-                log.warning("Очередь ASR переполнена, чанк seq=%d потерян", self.seq)
+                log.warning("Очередь ASR переполнена. Сбрасываем очередь для догона.")
+                # Очищаем очередь
+                while not self.asr_queue.empty():
+                    try:
+                        self.asr_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                # Кладем самый свежий чанк
+                self.asr_queue.put_nowait(job)
 
     async def _flush(self) -> None:
         if self.buffer.seconds < MIN_SECONDS:
@@ -680,17 +739,16 @@ class Session:
                 self.trans_queue.task_done()
 
     async def tts_worker(self) -> None:
-        loop = asyncio.get_running_loop()
         while True:
-            seq, start_sec, end_sec, source_text, translated_text = await self.tts_queue.get() # <-- ОБНОВЛЕНО
+            seq, start_sec, end_sec, source_text, translated_text = await self.tts_queue.get()
+            out_path = None # <--- ДОБАВИТЬ
             try:
-                # Пишем в SRT реальное время
                 self.srt_data.append((start_sec, end_sec, translated_text))
-                
+            
                 if self.subtitle_only or len(translated_text.strip()) < 3:
                     await self.send({"type": "subtitle", "seq": seq, "text": translated_text})
                     continue
-                
+            
                 scale = 1.0
                 if len(source_text) > 0:
                     ratio = len(translated_text) / len(source_text)
@@ -698,25 +756,71 @@ class Session:
                         scale = 0.8
                     elif ratio > 1.15:
                         scale = 0.9
-                        
-                with tempfile.TemporaryDirectory(prefix="rt_tts_") as tmp:
-                    wav_out_path = Path(tmp) / "chunk_ru.wav"
-                    await loop.run_in_executor(
-                        self.executor, 
-                        self.pipeline._tts.synthesize, 
-                        translated_text, 
-                        wav_out_path, 
-                        scale
-                    )
                     
-                    if wav_out_path.exists():
-                        wav_bytes = wav_out_path.read_bytes()
-                        payload = base64.b64encode(wav_bytes).decode("ascii")
-                        await self.send({"type": "audio", "seq": seq, "format": "wav", "data": payload, "text": translated_text})
+                tmp_dir = Path(tempfile.gettempdir())
+                out_path = tmp_dir / f"rt_tts_{uuid.uuid4().hex}.wav"
+                audio_format = "wav"
+                
+                # Проверяем, не включен ли кулдаун для Edge
+                use_edge = self.tts_engine == "edge"
+                if use_edge and time.monotonic() < self.edge_cooldown_until:
+                    log.info("Edge TTS на кулдауне. Используем Piper.")
+                    use_edge = False
+
+                use_xtts = self.tts_engine == "xtts" and self.xtts_tts
+                if use_xtts:
+                    try:
+                        out_path = out_path.with_suffix(".wav")
+                        audio_format = "wav"
+                        await self.xtts_tts.synthesize(translated_text, out_path, scale)
+                    except Exception as e:
+                        log.warning("XTTS упал: %s. Fallback на Piper.", e)
+                        await self.piper_tts.synthesize(translated_text, out_path, scale)
+                elif use_edge:
+                    try:
+                        out_path = out_path.with_suffix(".mp3")
+                        audio_format = "mp3"
+                        await self.edge_tts.synthesize(translated_text, out_path)
+                    
+                        # Успех! Сбрасываем счетчик ошибок
+                        self.edge_failures = 0 
+                    
+                    except Exception as e:
+                        log.warning("Ошибка Edge TTS: %s. Переключаемся на Piper.", e)
+                        self.edge_failures += 1
+                    
+                        # Если 3 ошибки подряд — включаем кулдаун на 30 секунд
+                        if self.edge_failures >= 3:
+                            self.edge_cooldown_until = time.monotonic() + 30.0
+                            log.warning("Edge TTS упал 3 раза подряд. Отключаем его на 30 секунд.")
+                            await self.send({"type": "info", "message": "Облачная озвучка временно недоступна (лимит Microsoft). Работаем локально."})
+                    
+                        # Fallback на Piper
+                        audio_format = "wav"
+                        out_path = out_path.with_suffix(".wav")
+                        await self.piper_tts.synthesize(translated_text, out_path, scale)
+                else:
+                    # Обычный Piper
+                    out_path = out_path.with_suffix(".wav")
+                    audio_format = "wav"
+                    await self.piper_tts.synthesize(translated_text, out_path, scale)
+                
+                if out_path.exists():
+                    audio_bytes = out_path.read_bytes()
+                    payload = base64.b64encode(audio_bytes).decode("ascii")
+                    await self.send({"type": "audio", "seq": seq, "format": audio_format, "data": payload, "text": translated_text})
+                
             except Exception as e:
-                log.error("Ошибка TTS: %s", e)
+                log.error("Глобальная ошибка TTS: %s", e)
             finally:
+                # Удаляем файл руками, если он был создан
+                if out_path and out_path.exists():
+                    try:
+                        out_path.unlink()
+                    except Exception:
+                        pass
                 self.tts_queue.task_done()
+
     async def _export_srt(self) -> None:
         if not self.srt_data:
             await self.send({"type": "srt-data", "content": ""})
@@ -839,7 +943,21 @@ async def lifespan(app: FastAPI):
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="pipeline")
     warmup_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="warmup") # <-- ДОБАВИТЬ
     log.info("Загрузка моделей...")
-    app.state.asr, app.state.tts = await loop.run_in_executor(executor, build_shared_models)
+    app.state.asr, app.state.piper_tts = await loop.run_in_executor(executor, build_shared_models)
+    app.state.edge_tts = await loop.run_in_executor(executor, build_edge_tts)
+    
+    if TTS_ENGINE == "xtts":
+        try:
+            app.state.xtts_tts = await loop.run_in_executor(executor, build_xtts_tts)
+            app.state.tts = app.state.xtts_tts
+            log.info("XTTS загружен и выбран основным движком")
+        except Exception as e:
+            log.error("Не удалось загрузить XTTS: %s. Откат на Piper.", e)
+            app.state.xtts_tts = None
+            app.state.tts = app.state.piper_tts
+    else:
+        app.state.xtts_tts = None
+        app.state.tts = app.state.piper_tts  # по умолчанию
     app.state.executor = executor
     app.state.warmup_executor = warmup_executor # <-- ДОБАВИТЬ
     log.info("Сервер готов")
@@ -847,11 +965,12 @@ async def lifespan(app: FastAPI):
     executor.shutdown(wait=False, cancel_futures=True)
 
 def voices_info(tts_adapter) -> dict:
-    if TTS_ENGINE == "xtts" and hasattr(tts_adapter, "list_voices"):
-        return {"engine": "xtts", "voices": tts_adapter.list_voices(), "voice": tts_adapter.current_voice}
-    elif TTS_ENGINE == "f5" and hasattr(tts_adapter, "list_voices"):
-        return {"engine": "f5", "voices": tts_adapter.list_voices(), "voice": tts_adapter.current_voice}
-    return {"engine": TTS_ENGINE, "voices": [], "voice": None}
+    if hasattr(tts_adapter, "list_voices"):
+        engine = getattr(tts_adapter, "ENGINE_NAME", TTS_ENGINE)
+        return {"engine": engine, "voices": tts_adapter.list_voices(),
+                "voice": tts_adapter.current_voice}
+    return {"engine": "piper", "voices": [], "voice": None}
+
     
 app = FastAPI(title="Realtime audio translator", lifespan=lifespan)
 
@@ -877,8 +996,48 @@ async def health() -> dict:
     return {"status": "ok"}
 
 @app.get("/voices")
-async def get_voices() -> dict:
-    return voices_info(app.state.tts)
+async def get_voices(engine: str | None = None) -> dict:
+    tts = app.state.xtts_tts if engine == "xtts" and app.state.xtts_tts else app.state.tts
+    return voices_info(tts)
+
+@app.post("/upload_voice")
+async def upload_voice(request: Request, file: UploadFile = File(...)):
+    origin = request.headers.get("origin", "")
+    if origin and not origin.startswith(("chrome-extension://", "opera-extension://", "extension://", "moz-extension://")):
+        raise HTTPException(403, "Invalid Origin")
+
+    raw = await file.read()
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Файл больше 10 МБ")
+
+    tmp_in = Path(tempfile.mktemp(suffix=Path(file.filename).suffix or ".bin"))
+    tmp_out = Path(tempfile.mktemp(suffix=".wav"))
+    tmp_in.write_bytes(raw)
+
+    ffmpeg = str(ffmpeg_bin_path / "ffmpeg.exe") if (ffmpeg_bin_path / "ffmpeg.exe").exists() else "ffmpeg"
+    try:
+        subprocess.run([
+            ffmpeg, "-y", "-i", str(tmp_in),
+            "-ar", "24000", "-ac", "1", "-sample_fmt", "s16",
+            "-t", "15",  # жёсткое ограничение 15 секунд
+            str(tmp_out)
+        ], check=True, capture_output=True, timeout=30)
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(400, f"ffmpeg не смог обработать файл: {e.stderr.decode()[:200]}")
+    finally:
+        tmp_in.unlink(missing_ok=True)
+
+    with wave.open(str(tmp_out)) as w:
+        duration = w.getnframes() / w.getframerate()
+    if duration < 3.0:
+        tmp_out.unlink(missing_ok=True)
+        raise HTTPException(400, "Слишком короткий образец (минимум 3 секунды)")
+
+    voice_id = f"user_{uuid.uuid4().hex[:8]}.wav"
+    dest = VOICES_DIR / voice_id
+    VOICES_DIR.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(tmp_out), str(dest))
+    return {"file": voice_id, "label": f"Мой голос ({int(duration)} с)"}
 
 @app.websocket("/ws/translate")
 async def ws_translate(ws: WebSocket) -> None:
@@ -916,7 +1075,10 @@ async def ws_translate(ws: WebSocket) -> None:
         asr=app.state.asr, translator=local_translator, tts=app.state.tts
     )
     
-    session = Session(ws, session_pipeline, app.state.executor, app.state.warmup_executor)
+    session = Session(
+        ws, session_pipeline, app.state.executor, app.state.warmup_executor,
+        app.state.piper_tts, app.state.edge_tts, app.state.xtts_tts
+    )
     worker_asr = asyncio.create_task(session.asr_worker())
     worker_trans = asyncio.create_task(session.translation_worker())
     worker_tts = asyncio.create_task(session.tts_worker())

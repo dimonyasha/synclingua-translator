@@ -61,9 +61,9 @@ async function startTranslation({ tabId, streamId }) {
     
     // Запрашиваем настройки (добавлен autoFallback)
     const s = await chrome.storage.local.get([
-      'xttsVoice', 'voice', 'chunkSeconds', 
-      'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl',
-      'subtitleOnly', 'autoFallback' 
+        'xttsVoice', 'voice', 'chunkSeconds', 
+        'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl',
+        'subtitleOnly', 'autoFallback', 'glossary', 'ttsEngine', 'edgeVoice'
     ]);
     
     let translation;
@@ -84,14 +84,17 @@ async function startTranslation({ tabId, streamId }) {
       translation = { mode: 'local' };
     }
     
+	const engine = s.ttsEngine ?? "piper";
+	const voice = engine === "xtts" ? (s.xttsVoice ?? "reference.wav") : (s.voice ?? "male_1");
     const res = await sendToOffscreen({ 
       type: 'start-capture', 
       streamId, 
-      voice: s.xttsVoice ?? s.voice ?? null,
+      voice,
       chunkSeconds: s.chunkSeconds ?? 4.0,
       translation: translation,
       subtitleOnly: s.subtitleOnly ?? false,
-	  glossary: s.glossary ?? ""
+      glossary: s.glossary ?? "",
+      ttsEngine: engine,
     });
     
     if (!res?.ok) throw new Error(res?.error || 'Offscreen-документ не запустил захват');
@@ -167,13 +170,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         chrome.action.setBadgeText({ text: '' });
         return { ok: true };
 	  case 'set-volume':
-        await sendToOffscreen({ type: 'set-volume', transVol: msg.transVol, origVol: msg.origVol });
+        if ((await getState()).active && (await hasOffscreen())) {
+          try { await sendToOffscreen({ type: 'set-volume', transVol: msg.transVol, origVol: msg.origVol }, 2); } catch {}
+        }
         return { ok: true };
       case 'set-voice': {
-        await chrome.storage.local.set({ xttsVoice: msg.voice }); // можно оставить, работает
+        const { ttsEngine } = await chrome.storage.local.get('ttsEngine');
+        if (ttsEngine === 'xtts') {
+          await chrome.storage.local.set({ xttsVoice: msg.voice });
+        } else {
+          await chrome.storage.local.set({ voice: msg.voice });
+        }
         if ((await getState()).active && (await hasOffscreen())) {
           try { await sendToOffscreen({ type: 'set-voice', voice: msg.voice }, 1); }
-          catch { /* offscreen закрывается */ }
+          catch {}
         }
         return { ok: true };
       }
@@ -212,6 +222,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               try { await sendToOffscreen({ type: 'set-glossary', glossary: msg.value }, 1); } catch {}
           }
           return { ok: true };
+	  case 'set-tts-engine':
+          if ((await getState()).active && (await hasOffscreen())) {
+              try { await sendToOffscreen({ type: 'set-tts-engine', engine: msg.engine, voice: msg.voice }, 1); } catch {}
+          }
+          return { ok: true };
 	  case 'set-keep-alive':
         await chrome.storage.local.set({ keepAlive: msg.value });
         return { ok: true };        
@@ -239,7 +254,7 @@ chrome.tabs.onActivated.addListener(async (activeInfo) => {
   const state = await getState();
   if (state.active && state.tabId !== activeInfo.tabId) {
     const { keepAlive } = await chrome.storage.local.get('keepAlive');
-    if (!keepAlive) {
+    if (keepAlive === false) { // не задано = включено (как галочка в попапе по умолчанию)
       console.log("Смена вкладки: останавливаем перевод.");
       await stopTranslation();
     }

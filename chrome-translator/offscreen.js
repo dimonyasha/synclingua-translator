@@ -42,6 +42,8 @@ let currentTransVol = 1.0;
 let currentOrigVol = 1.0;
 let currentSubtitleOnly = false;
 let currentGlossary = "";
+let currentTtsEngine = "piper";
+let currentEdgeVoice = "ru-RU-DmitryNeural";
 
 // ------------------------------------------------------------ связь с background
 function report(status, detail = '') {
@@ -61,6 +63,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         currentTranslation = msg.translation || { mode: 'local' };
 		currentSubtitleOnly = msg.subtitleOnly ?? false;
 		currentGlossary = msg.glossary ?? "";
+		currentTtsEngine = msg.ttsEngine ?? "piper";
         await startCapture(msg.streamId);
       } 
       else if (msg.type === 'stop-capture') await stopCapture();
@@ -86,6 +89,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
               ws.send(JSON.stringify({ type: 'set-glossary', glossary: currentGlossary }));
           }
       }
+	  else if (msg.type === 'set-tts-engine') {
+          currentTtsEngine = msg.engine;
+          currentEdgeVoice = msg.voice;
+          if (msg.voice) preferredVoice = msg.voice; // после переподключения вернётся именно этот голос
+          if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'set-tts-engine', engine: currentTtsEngine, voice: currentEdgeVoice }));
+          }
+      }
 	  else if (msg.type === 'set-volume') {
         currentTransVol = msg.transVol;
         currentOrigVol = msg.origVol;
@@ -93,11 +104,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         applyOriginalGain(); // Применяем громкость с учетом ducking
         if (translationGain) {
             translationGain.gain.setTargetAtTime(currentTransVol, ctx.currentTime, 0.05);
-        }
-      }
-      else if (msg.type === 'set-voice') {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'set-voice', voice: msg.voice }));
         }
       }
       else if (msg.type === 'set-translation') {
@@ -210,14 +216,24 @@ async function stopCapture() {
 async function connectWs() {
     // Запрашиваем токен у сервера перед подключением
     let token = "";
-    try {
-        const res = await fetch('http://127.0.0.1:8000/auth');
-        const data = await res.json();
-        token = data.token;
-    } catch (e) {
-        console.error("[offscreen] Не удалось получить токен авторизации", e);
+    let success = false;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            const res = await fetch('http://127.0.0.1:8000/auth');
+            const data = await res.json();
+            token = data.token;
+            success = true;
+            break; // Успех, выходим из цикла
+        } catch (e) {
+            console.warn(`[offscreen] Попытка ${attempt} получить токен провалилась: ${e.message}`);
+            if (attempt < 3) await new Promise(r => setTimeout(r, 1000)); // Ждем 1 сек перед повтором
+        }
+    }
+
+    if (!success) {
+        console.error("[offscreen] Не удалось получить токен авторизации после 3 попыток");
         report('reconnecting', 'Ошибка авторизации');
-        return; // Без токена не подключаемся
+        return; 
     }
 
     const sock = new WebSocket(`${WS_URL}?token=${token}`);
@@ -237,7 +253,8 @@ async function connectWs() {
           ...currentTranslation 
       }));
       sock.send(JSON.stringify({ type: 'set-glossary', glossary: currentGlossary }));
-      report('running');
+      sock.send(JSON.stringify({ type: 'set-tts-engine', engine: currentTtsEngine }));
+	  report('running');
     };
 
   sock.onmessage = (ev) => {
@@ -287,7 +304,7 @@ function handleServerMessage(raw) {
         .catch(err => console.error('[offscreen] Ошибка очереди аудио:', err));
         
       if (msg.text) {
-          chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text });
+          chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text }).catch(() => {});
       }
       break;
     case 'error':
@@ -312,7 +329,7 @@ function handleServerMessage(raw) {
     case 'no_speech':
     case 'subtitle':
       if (msg.text) {
-          chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text });
+          chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text }).catch(() => {});
       }
       break;    
     case 'srt-data':

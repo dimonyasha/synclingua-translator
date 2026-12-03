@@ -41,7 +41,7 @@ from fastapi import UploadFile, File, Request, HTTPException
 
 # Приветственное сообщение с донатом
 print("=" * 60)
-print("SyncLingua Server v1.6.0")
+print("SyncLingua Server v1.6.1")
 print("Проект работает полностью локально. Спасибо, что вы с нами!")
 print("Поддержать разработку: https://boosty.to/dimonyasha")
 print("=" * 60)
@@ -352,6 +352,7 @@ class Session:
         self.piper_tts = piper_tts
         self.edge_tts = edge_tts    
         self.xtts_tts = xtts_tts
+        self._loading_xtts = False
         self.tts_engine = "piper"
         self.current_tts = pipeline._tts  # это Piper по умолчанию
         # --- ПРЕДОХРАНИТЕЛЬ ДЛЯ EDGE TTS ---
@@ -488,6 +489,7 @@ class Session:
                 await self.send_error("Битый base64 в аудио-чанке")
                 return
             await self._on_audio(raw)
+            
         elif mtype == "set-chunk":
             try:
                 val = float(data.get("value"))
@@ -498,34 +500,64 @@ class Session:
                     await self.send_error("Недопустимое значение chunk_seconds")
             except (ValueError, TypeError):
                 await self.send_error("Некорректное значение chunk_seconds")
+                
         elif mtype == "set-subtitle-only":
             self.subtitle_only = data.get("value", False)
             log.info("Режим 'Только субтитры': %s", self.subtitle_only)
             await self.send({"type": "info", "message": f"Subtitle only: {self.subtitle_only}"})
+            
         elif mtype in ("set-voice", "set-xtts-voice"):
             await self._on_set_voice(data.get("voice"))
+            
         elif mtype == "set-tts-engine":
+            # ===== НАЧАЛО НОВОГО БЛОКА =====
             engine = data.get("engine", "piper")
             voice = data.get("voice")
+            
             if engine == "edge":
                 self.tts_engine = "edge"
-                self.current_tts = self.edge_tts  # <--- Берем из сессии
+                self.current_tts = self.edge_tts
                 if voice:
                     self.current_tts.change_voice(voice)
+            
             elif engine == "xtts":
+                # ЛЕНИВАЯ ЗАГРУЗКА XTTS
                 if not self.xtts_tts:
-                    await self.send_error("XTTS не загружен на сервере")
-                    return
+                    if self._loading_xtts:
+                        await self.send_error("XTTS уже загружается, подождите...")
+                        return
+                    
+                    self._loading_xtts = True
+                    await self.send({"type": "info", "message": "Первый запуск XTTS. Загрузка модели в память (около 20 секунд)..."})
+                    
+                    try:
+                        loop = asyncio.get_running_loop()
+                        # Загружаем в фоне, чтобы не блокировать веб-сокет
+                        new_xtts = await loop.run_in_executor(self.executor, build_xtts_tts)
+                        self.xtts_tts = new_xtts
+                        app.state.xtts_tts = new_xtts # Обновляем глобальное состояние
+                        log.info("XTTS успешно загружен на лету!")
+                    except Exception as e:
+                        log.error("Ошибка ленивой загрузки XTTS: %s", e)
+                        await self.send_error(f"Не удалось загрузить XTTS: {e}")
+                        return
+                    finally:
+                        self._loading_xtts = False
+
                 self.tts_engine = "xtts"
                 self.current_tts = self.xtts_tts
                 if voice:
-                    self.current_tts.change_voice(voice)            
+                    self.current_tts.change_voice(voice)
+            
             else:
                 self.tts_engine = "piper"
-                self.current_tts = self.piper_tts # <--- Тоже берем из сессии
+                self.current_tts = self.piper_tts
                 if voice:
                     self.current_tts.change_voice(voice)
+                    
             await self.send({"type": "info", "message": f"TTS engine set to {engine}"})
+            # ===== КОНЕЦ НОВОГО БЛОКА =====
+
         elif mtype == "flush":
             await self._flush()
         elif mtype == "reset":
@@ -535,7 +567,7 @@ class Session:
             await self._export_srt()
         elif mtype == "config":
             await self._on_config(data)
-        elif mtype == "set-translation":     # <--- ДОБАВИТЬ ВОТ ЭТИ ДВЕ СТРОКИ
+        elif mtype == "set-translation":
             await self._on_set_translation(data)
         elif mtype == "set-glossary":
             self.glossary = data.get("glossary", "").strip()

@@ -197,44 +197,52 @@ let voicesReq = 0;
 async function loadVoices(engine = 'xtts') {
   if (engine !== 'xtts') return;
   const my = ++voicesReq;
-  const stale = () => my !== voicesReq; // пришёл более новый запрос
+  const stale = () => my !== voicesReq;
   const piperBlock = document.getElementById('piper-voice-block');
   const xttsBlock = document.getElementById('voice-block');
+  
   try {
     const res = await fetch(`${SERVER_HTTP}/voices?engine=xtts`, { cache: 'no-store' });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const info = await res.json();
     if (stale()) return;
 
+    // Если сервер отдал голоса XTTS — всё отлично
     if (info.engine === 'xtts' && info.voices?.length) {
       xttsVoiceSelect.replaceChildren(...info.voices.map((v) => new Option(v.label, v.file)));
       const { xttsVoice } = await chrome.storage.local.get('xttsVoice');
       if (stale()) return;
       const files = info.voices.map((v) => v.file);
       xttsVoiceSelect.value = files.includes(xttsVoice) ? xttsVoice : info.voice;
+      
       xttsBlock.style.display = 'block';
       piperBlock.style.display = 'none';
+      xttsWarning.style.display = 'block';
+      xttsWarning.textContent = XTTS_WARNING_DEFAULT; // Возвращаем стандартное предупреждение о лицензии
       return;
     }
 
-    // Сервер вернул piper или пустой список: XTTS на сервере не загружен
-    xttsBlock.style.display = 'none';
-    piperBlock.style.display = 'block';
-    xttsWarning.textContent = '⚠️ XTTS не загружен на сервере (TTS_ENGINE != xtts или нет GPU).';
-    xttsWarning.style.display = 'block';
-  } catch {
-    if (stale()) return;
-    // Сервер недоступен: остаёмся в блоке XTTS, чтобы интерфейс не противоречил выбранному движку
-    const { xttsVoice } = await chrome.storage.local.get('xttsVoice');
-    if (stale()) return;
-    if (xttsVoice && ![...xttsVoiceSelect.options].some((o) => o.value === xttsVoice)) {
-      xttsVoiceSelect.append(new Option(xttsVoice, xttsVoice));
-    }
-    if (xttsVoice) xttsVoiceSelect.value = xttsVoice;
+    // Если сервер ещё грузит XTTS (вернул piper) — показываем "Загрузку"
     xttsBlock.style.display = 'block';
     piperBlock.style.display = 'none';
-    xttsWarning.textContent = '⚠️ Сервер недоступен: список голосов не загружен. Запустите server.py.';
     xttsWarning.style.display = 'block';
+    xttsWarning.textContent = '⏳ XTTS загружается на сервере (около 20 сек). Пожалуйста, подождите...';
+    xttsVoiceSelect.innerHTML = '<option value="">Загрузка...</option>';
+    
+    // Ждём 3 секунды и пробуем снова (если движок всё ещё XTTS)
+    setTimeout(() => {
+        if (document.getElementById('tts-engine').value === 'xtts') {
+            loadVoices('xtts');
+        }
+    }, 3000);
+
+  } catch {
+    if (stale()) return;
+    // Сервер недоступен
+    xttsBlock.style.display = 'block';
+    piperBlock.style.display = 'none';
+    xttsWarning.style.display = 'block';
+    xttsWarning.textContent = '⚠️ Сервер недоступен: список голосов не загружен. Запустите server.py.';
   }
 }
 

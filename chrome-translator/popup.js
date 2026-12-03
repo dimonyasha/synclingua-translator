@@ -239,7 +239,8 @@ async function loadVoices(engine = 'xtts') {
   } catch {
     if (stale()) return;
     // Сервер недоступен
-    xttsBlock.style.display = 'block';
+    document.getElementById('server-offline').style.display = 'block';
+	xttsBlock.style.display = 'block';
     piperBlock.style.display = 'none';
     xttsWarning.style.display = 'block';
     xttsWarning.textContent = '⚠️ Сервер недоступен: список голосов не загружен. Запустите server.py.';
@@ -379,4 +380,14 @@ chrome.runtime.onMessage.addListener((msg) => {
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
     }
+
+// Проверка статуса сервера при открытии окна
+fetch(`${SERVER_HTTP}/voices`, { cache: 'no-store' })
+  .then((res) => {
+    if (!res.ok) throw new Error();
+    document.getElementById('server-offline').style.display = 'none';
+  })
+  .catch(() => {
+    document.getElementById('server-offline').style.display = 'block';
+  });
 });

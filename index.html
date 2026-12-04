@@ -159,13 +159,19 @@
             </p>
             <!-- Главная кнопка: Chrome Web Store -->
             <a href="https://chromewebstore.google.com/detail/synclingua-translator/mljjcbcijdfcddidpghgpmpofpikidca" target="_blank" onclick="ym(114243026, 'reachGoal', 'chrome_install'); return true;" class="btn" style="display: inline-flex; align-items: center; justify-content: center; gap: 10px;">
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="24" height="24">
-                    <circle cx="50" cy="50" r="50" fill="#fff"/>
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="24" height="24" style="flex-shrink: 0;">
+                    <!-- Красный сектор (верх) -->
                     <path d="M50 50 L50 0 A50 50 0 0 1 93.3 25 Z" fill="#EA4335"/>
-                    <path d="M50 50 L93.3 25 A50 50 0 0 1 50 100 Z" fill="#34A853"/>
-                    <path d="M50 50 L50 100 A50 50 0 0 1 6.7 25 Z" fill="#FBBC05"/>
+                    <!-- Желтый сектор (низ-право) -->
+                    <path d="M50 50 L93.3 25 A50 50 0 0 1 50 100 Z" fill="#FBBC05"/>
+                    <!-- Зеленый сектор (низ-лево) -->
+                    <path d="M50 50 L50 100 A50 50 0 0 1 6.7 25 Z" fill="#34A853"/>
+                    <!-- Красный сектор (верх-лево, чтобы закрыть круг) -->
+                    <path d="M50 50 L6.7 25 A50 50 0 0 1 50 0 Z" fill="#EA4335"/>
+                    <!-- Белое кольцо -->
+                    <circle cx="50" cy="50" r="26" fill="#fff"/>
+                    <!-- Синий центр -->
                     <circle cx="50" cy="50" r="20" fill="#4285F4"/>
-                    <circle cx="50" cy="50" r="22" fill="none" stroke="#fff" stroke-width="4"/>
                 </svg>
                 Установить расширение (Chrome)
             </a>

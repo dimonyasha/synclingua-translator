@@ -7,7 +7,7 @@
 </p>
 
 **Синхронный перевод звука вкладки с озвучкой и субтитрами. Приватно, локально и бесплатно.**
-
+[![Chrome Web Store](https://img.shields.io/badge/Chrome_Web_Store-Установить-blue?logo=google-chrome&logoColor=white)](https://chromewebstore.google.com/detail/synclingua-translator/mljjcbcijdfcddidpghgpmpofpikidca)
 [![Статус](https://img.shields.io/badge/Version-1.6.1-success)](#)
 [![Платформа](https://img.shields.io/badge/Platform-Windows%2010%2F11-blue)](#)
 [![Лицензия](https://img.shields.io/badge/License-MIT-green)](#)
@@ -69,7 +69,7 @@ SyncLingua — это расширение для браузера и локал
 
 ## 🚀 Установка и запуск (Для пользователей)
 
-### Шаг 1: Установите SyncLingua
+### Шаг 1: Установите SyncLingua Server
 Перейдите в раздел **Releases** на этой странице.
 Скачайте файл `SyncLingua_Setup.exe` и запустите его.
 Следуйте инструкциям установщика. В конце установки запустится **Setup Assistant**, который автоматически скачает и установит все необходимые нейросети (Ollama, Whisper, модели перевода). Просто дождитесь окончания загрузки.
@@ -79,23 +79,13 @@ SyncLingua — это расширение для браузера и локал
 Дождитесь появления в консоли строки `Uvicorn running on http://127.0.0.1:8000`. Окно не закрывайте.
 
 ### Шаг 3: Установите расширение в браузер
-Так как расширение пока не опубликовано в официальном магазине, установим его через «Режим разработчика»:
-
-Откройте браузер и перейдите по адресу chrome://extensions/ (или browser://extensions/ для Яндекс.Браузера).
-
-Включите «Режим разработчика» (тумблер в правом верхнем углу).
-
-Нажмите кнопку «Загрузить распакованное расширение».
-
-Перейдите в папку, куда установилась программа (по умолчанию: C:\Program Files\SyncLingua\chrome-translator), и выберите её.
-
-Расширение установлено! Закрепите иконку SyncLingua на панели.
+Перейдите в [Chrome Web Store](https://chromewebstore.google.com/detail/synclingua-translator/mljjcbcijdfcddidpghgpmpofpikidca) и нажмите «Установить».
+*(Для Яндекс.Браузера, Opera и других браузеров на базе Chromium используйте эту же ссылку).*
+Закрепите иконку SyncLingua на панели браузера.
 
 ### Шаг 4: Использование
 Откройте видео на YouTube, Twitch или другом сайте.
-
 Нажмите на иконку SyncLingua и нажмите «Включить перевод».
-
 Наслаждайтесь русской озвучкой и субтитрами!
 
 🌐 Гибридный режим (Локально / Облако)

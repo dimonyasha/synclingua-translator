@@ -19,6 +19,9 @@ const origVolVal = document.getElementById('orig-vol-val');
 const voiceSelect = document.getElementById('voice-select');
 const showSubs = document.getElementById('show-subs');
 const subSize = document.getElementById('sub-size');
+const subOpacity = document.getElementById('sub-opacity');
+const subOpacityVal = document.getElementById('sub-opacity-val');
+const subColor = document.getElementById('sub-color');
 const xttsVoiceSelect = document.getElementById('xtts-voice-select'); // <-- для XTTS/F5
 const voiceBlock = document.getElementById('voice-block'); // <-- блок XTTS
 const chunkSeconds = document.getElementById('chunk-seconds');
@@ -33,6 +36,7 @@ const xttsWarning = document.getElementById('xtts-warning');
 const uploadBtn = document.getElementById('upload-voice-btn');
 const uploadInput = document.getElementById('upload-voice-input');
 const XTTS_WARNING_DEFAULT = xttsWarning.textContent;
+
 
 const STATUS_TEXT = {
   idle: 'Выключено', starting: 'Запуск…', running: 'Работает: слушаю вкладку',
@@ -57,7 +61,7 @@ function render(state = { active: false, status: 'idle', detail: '', tabId: null
 }
 
 // --- Восстановление настроек ---
-chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'chunkSeconds', 'keepAlive', 'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl', 'subtitleOnly', 'autoFallback', 'glossary', 'ttsEngine', 'xttsVoice', 'voice'], (res) => {
+chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'subOpacity', 'subColor', 'chunkSeconds', 'keepAlive', 'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl', 'subtitleOnly', 'autoFallback', 'glossary', 'ttsEngine', 'xttsVoice', 'voice'], (res) => {
   const savedEngine = res.ttsEngine ?? 'piper';
   document.getElementById('tts-engine').value = savedEngine;
   if (res.voice && [...voiceSelect.options].some((o) => o.value === res.voice)) voiceSelect.value = res.voice;
@@ -69,6 +73,9 @@ chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'chunkSe
   glossaryText.value = res.glossary ?? '';
   showSubs.checked = res.showSubs ?? true;
   subSize.value = res.subSize ?? '24';
+  subOpacity.value = res.subOpacity ?? '0.7';
+  subOpacityVal.textContent = res.subOpacity ?? '0.7';
+  subColor.value = res.subColor ?? '#ffffff';  
   chunkSeconds.value = res.chunkSeconds ?? 4.0;
   chunkVal.textContent = (res.chunkSeconds ?? 4.0).toFixed(1);
   keepAlive.checked = res.keepAlive ?? true;
@@ -138,9 +145,43 @@ showSubs.addEventListener('change', () => {
   chrome.runtime.sendMessage({ target: 'background', type: 'update-sub-settings', show: showSubs.checked, size: subSize.value });
 });
 
+// Замена существующего обработчика размера субтитров на этот:
 subSize.addEventListener('change', () => {
   chrome.storage.local.set({ subSize: subSize.value });
-  chrome.runtime.sendMessage({ target: 'background', type: 'update-sub-settings', show: showSubs.checked, size: subSize.value });
+  chrome.runtime.sendMessage({ 
+      target: 'background', 
+      type: 'update-sub-settings', 
+      show: showSubs.checked, 
+      size: subSize.value,
+      opacity: subOpacity.value,
+      color: subColor.value
+  });
+});
+
+// Обработчики для новых полей:
+subOpacity.addEventListener('input', () => {
+  subOpacityVal.textContent = subOpacity.value;
+  chrome.storage.local.set({ subOpacity: subOpacity.value });
+  chrome.runtime.sendMessage({ 
+      target: 'background', 
+      type: 'update-sub-settings', 
+      show: showSubs.checked, 
+      size: subSize.value,
+      opacity: subOpacity.value,
+      color: subColor.value
+  });
+});
+
+subColor.addEventListener('input', () => {
+  chrome.storage.local.set({ subColor: subColor.value });
+  chrome.runtime.sendMessage({ 
+      target: 'background', 
+      type: 'update-sub-settings', 
+      show: showSubs.checked, 
+      size: subSize.value,
+      opacity: subOpacity.value,
+      color: subColor.value
+  });
 });
 
 chunkSeconds.addEventListener('input', () => {

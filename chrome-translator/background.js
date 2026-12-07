@@ -13,8 +13,16 @@ async function setState(patch) {
   const next = { ...(await getState()), ...patch };
   await chrome.storage.session.set({ state: next });
   
-  // Отправляем сообщение напрямую во все открытые попапы
   chrome.runtime.sendMessage({ target: 'popup', type: 'state-changed', state: next }).catch(() => {});
+  
+  // ОПОВЕЩАЕМ ПАНЕЛЬ НА ЭКРАНЕ
+  if (next.tabId) {
+      chrome.tabs.sendMessage(next.tabId, { 
+          target: 'content', 
+          type: 'update-status', 
+          active: next.active 
+      }).catch(() => {});
+  }
   
   return next;
 }
@@ -107,12 +115,20 @@ async function startTranslation({ tabId, streamId }) {
 }
 
 async function stopTranslation() {
+  const currentState = await getState(); // Запоминаем текущее состояние
+  const tabId = currentState.tabId;
+
   if (await hasOffscreen()) {
-    try { await sendToOffscreen({ type: 'stop-capture' }, 1); } catch { /* уже закрыт */ }
+    try { await sendToOffscreen({ type: 'stop-capture' }, 1); } catch { }
     await chrome.offscreen.closeDocument().catch(() => {});
-    // Даем браузеру 200 мс, чтобы окончательно убить процесс
-    await new Promise(r => setTimeout(r, 200)); 
+    await new Promise(r => setTimeout(r, 200));
   }
+  
+  // Отправляем команду панели на странице, чтобы она переключилась в режим "Play"
+  if (tabId) {
+      chrome.tabs.sendMessage(tabId, { target: 'content', type: 'update-status', active: false }).catch(() => {});
+  }
+
   await setState(IDLE);
   chrome.action.setBadgeText({ text: '' });
 }
@@ -128,7 +144,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'stop':
         await stopTranslation();
         return { ok: true };
-      case 'capture-ended': 
+      case 'start-from-content':
+        try {
+          // Берем ID вкладки прямо из сообщения, которое прислал content.js
+          const tabId = _sender.tab.id; 
+          const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
+          return await startTranslation({ tabId, streamId });
+        } catch (err) {
+          return { ok: false, error: err.message };
+        }
+	  case 'capture-ended': 
         await stopTranslation();
         return { ok: true };
       case 'fatal-error':
@@ -169,9 +194,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'clear-badge':
         chrome.action.setBadgeText({ text: '' });
         return { ok: true };
-	  case 'set-volume':
-        if ((await getState()).active && (await hasOffscreen())) {
-          try { await sendToOffscreen({ type: 'set-volume', transVol: msg.transVol, origVol: msg.origVol }, 2); } catch {}
+      case 'set-volume':
+        await sendToOffscreen({ type: 'set-volume', transVol: msg.transVol, origVol: msg.origVol });
+        const stateForVol = await getState();
+        if (stateForVol.tabId) {
+            chrome.tabs.sendMessage(stateForVol.tabId, { 
+                target: 'content', 
+                type: 'update-volume', 
+                transVol: msg.transVol 
+            }).catch(() => {});
         }
         return { ok: true };
       case 'set-voice': {
@@ -195,7 +226,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             target: 'content', 
             type: 'update-sub-settings', 
             show: msg.show, 
-            size: msg.size 
+            size: msg.size, 
+			opacity: msg.opacity, 
+            color: msg.color      
           }).catch(() => {});
         }
         return { ok: true };
@@ -237,6 +270,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             chrome.tabs.sendMessage(state.tabId, { target: 'content', type: 'subtitle', text: msg.text }).catch(() => {});
         }
         return { ok: true };
+      case 'get-state':
+        return await getState();
       // -------------------------------------
 
       default:

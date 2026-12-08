@@ -34,8 +34,11 @@ import uuid
 import subprocess
 import logging
 
-from transformers import logging as hf_logging
-hf_logging.set_verbosity_error()
+try:
+    from transformers import logging as hf_logging
+    hf_logging.set_verbosity_error()
+except ImportError:
+    pass # В Lite-версии (без XTTS) библиотеки transformers нет, и это нормально
 
 from fastapi import UploadFile, File, Request, HTTPException
 
@@ -166,7 +169,14 @@ def _app_dir() -> Path:
         return Path(sys.executable).parent
     return Path(__file__).resolve().parent
 
+# Ищем папку voices. Сначала рядом с exe, потом на уровень выше (куда кладет установщик)
 VOICES_DIR = Path(os.getenv("VOICES_DIR", _app_dir() / "voices"))
+
+if not VOICES_DIR.exists() or not list(VOICES_DIR.glob("*.wav")):
+    parent_voices = _app_dir().parent / "voices"
+    if parent_voices.exists() and list(parent_voices.glob("*.wav")):
+        VOICES_DIR = parent_voices
+        print(f"[Config] Голоса найдены в родительской папке: {VOICES_DIR}")
 XTTS_DEFAULT_VOICE = os.getenv("XTTS_VOICE", "reference.wav")
 
 def build_edge_tts():
@@ -778,7 +788,7 @@ class Session:
                 self.srt_data.append((start_sec, end_sec, translated_text))
             
                 if self.subtitle_only or len(translated_text.strip()) < 3:
-                    await self.send({"type": "subtitle", "seq": seq, "text": translated_text})
+                    await self.send({"type": "subtitle", "seq": seq, "text": translated_text, "original": source_text})
                     continue
             
                 scale = 1.0
@@ -840,7 +850,7 @@ class Session:
                 if out_path.exists():
                     audio_bytes = out_path.read_bytes()
                     payload = base64.b64encode(audio_bytes).decode("ascii")
-                    await self.send({"type": "audio", "seq": seq, "format": audio_format, "data": payload, "text": translated_text})
+                    await self.send({"type": "audio", "seq": seq, "format": audio_format, "data": payload, "text": translated_text, "original": source_text})
                 
             except Exception as e:
                 log.error("Глобальная ошибка TTS: %s", e)

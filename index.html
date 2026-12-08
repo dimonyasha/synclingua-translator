@@ -136,6 +136,10 @@
             border: none; /* Убираем серую рамку, чтобы окно парило */
             box-shadow: 0 15px 35px rgba(0,0,0,0.6); /* Более глубокая и мягкая тень */
         }
+        .screenshots img.transcript-img {
+            max-width: 450px; /* Уменьшает ширину */
+            width: 100%;
+        }        
         footer {
             text-align: center;
             color: var(--text-muted);
@@ -268,7 +272,7 @@
         </div>
 
         <div class="screenshots">
-            <img src="screen_transcript.png" alt="Умный конспект SyncLingua с переводом и оригиналом">
+            <img src="screen_transcript.png" class="transcript-img" alt="Умный конспект SyncLingua с переводом и оригиналом">
             <img src="screen_youtube.png" alt="Работа на YouTube">
             <img src="screen_popup.png" class="popup-img" alt="Настройки расширения">
         </div>

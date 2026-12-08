@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "SyncLingua Translator",
-  "version": "1.6.1",
+  "version": "1.8.0",
   "description": "Синхронный перевод звука вкладки с озвучкой и субтитрами.",
   "homepage_url": "https://github.com/dimonyasha/synclingua-translator",
   "minimum_chrome_version": "116",
-  "permissions": ["tabCapture", "offscreen", "activeTab", "storage"],
+  "permissions": ["tabCapture", "desktopCapture", "tabs", "offscreen", "activeTab", "storage", "scripting"],
   "host_permissions": [
     "http://127.0.0.1:8000/*",
     "ws://127.0.0.1:8000/*"

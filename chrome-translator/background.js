@@ -2,7 +2,7 @@
 // Сам звук не трогает: в service worker нет Web Audio API.
 
 const OFFSCREEN_PATH = 'offscreen.html';
-const IDLE = { active: false, status: 'idle', detail: '', tabId: null };
+const IDLE = { active: false, status: 'idle', detail: '', tabId: null, captureSource: 'tab' };
 
 // ---- состояние (переживает «засыпание» service worker) ----
 async function getState() {
@@ -27,6 +27,39 @@ async function setState(patch) {
   return next;
 }
 
+// ---- журнал фраз (конспект) ----
+const LOG_KEY = 'transcriptLog';
+const LOG_MAX = 5000;
+let logQueue = Promise.resolve(); // записи в журнал идут строго по очереди
+
+function logOp(fn) {
+  const p = logQueue.then(async () => {
+    const stored = (await chrome.storage.local.get(LOG_KEY))[LOG_KEY];
+    const entries = Array.isArray(stored) ? stored : [];
+    const out = fn(entries) ?? entries;
+    await chrome.storage.local.set({ [LOG_KEY]: out });
+  });
+  logQueue = p.catch((e) => console.error('[log]', e));
+  return p;
+}
+
+function notifyLog(message) {
+  chrome.runtime.sendMessage({ target: 'transcript-view', ...message }).catch(() => {});
+}
+
+function cleanEntry(e) {
+  if (!e || typeof e.text !== 'string' || !e.text.trim()) return null;
+  return {
+    id: String(e.id ?? Date.now()),
+    t: Number(e.t) || Date.now(),
+    session: Number(e.session) || Date.now(),
+    seq: e.seq ?? null,
+    text: e.text.slice(0, 2000),
+    original: typeof e.original === 'string' ? e.original.slice(0, 2000) : '',
+    starred: !!e.starred,
+  };
+}
+
 // ---- offscreen-документ ----
 async function hasOffscreen() {
   const ctxs = await chrome.runtime.getContexts({
@@ -36,13 +69,17 @@ async function hasOffscreen() {
   return ctxs.length > 0;
 }
 
-async function ensureOffscreen() {
+async function ensureOffscreen(captureSource = 'tab') {
   if (await hasOffscreen()) return;
+  // Для экрана не указываем AUDIO_PLAYBACK: у такого документа Chrome может закрыть страницу
+  // после 30 секунд без воспроизведения, а в режиме экрана оригинал через документ не играет.
+  const reasons = captureSource === 'screen'
+    ? ['USER_MEDIA']
+    : ['USER_MEDIA', 'AUDIO_PLAYBACK'];
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_PATH,
-    // USER_MEDIA: getUserMedia с tab-стримом; AUDIO_PLAYBACK: звук оригинала и перевода.
-    reasons: ['USER_MEDIA', 'AUDIO_PLAYBACK'],
-    justification: 'Захват звука вкладки, обработка в AudioWorklet и воспроизведение перевода',
+    reasons,
+    justification: 'Захват звука вкладки и системного звука для перевода',
   });
 }
 
@@ -57,17 +94,15 @@ async function sendToOffscreen(message, attempts = 5) {
     }
   }
 }
-
 // ---- команды ----
-async function startTranslation({ tabId, streamId }) {
+async function startTranslation({ tabId, streamId, captureSource = 'tab' }) {
   if ((await getState()).active) await stopTranslation();
-  await setState({ active: true, status: 'starting', detail: '', tabId });
   chrome.action.setBadgeText({ text: '' });
-  
+  await setState({ active: true, status: 'starting', detail: '', tabId, captureSource });
+
   try {
-    await ensureOffscreen();
-    
-    // Запрашиваем настройки (добавлен autoFallback)
+    if (captureSource !== 'screen' && !streamId) throw new Error('Не получен идентификатор источника звука (streamId).');
+    await ensureOffscreen(captureSource);
     const s = await chrome.storage.local.get([
         'xttsVoice', 'voice', 'chunkSeconds', 
         'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl',
@@ -79,7 +114,6 @@ async function startTranslation({ tabId, streamId }) {
       if (!s.cloudUrl || !s.cloudKey || !s.cloudModel) {
         throw new Error('Для облака укажите URL, ключ и модель в настройках.');
       }
-      
       translation = {
         mode: 'cloud',
         base_url: s.cloudUrl,
@@ -92,20 +126,27 @@ async function startTranslation({ tabId, streamId }) {
       translation = { mode: 'local' };
     }
     
-	const engine = s.ttsEngine ?? "piper";
-	const voice = engine === "xtts" ? (s.xttsVoice ?? "reference.wav") : (s.voice ?? "male_1");
+    const engine = s.ttsEngine ?? "piper";
+    const voice = engine === "xtts" ? (s.xttsVoice ?? "reference.wav") : (s.voice ?? "male_1");
+
     const res = await sendToOffscreen({ 
       type: 'start-capture', 
       streamId, 
+      captureSource: captureSource, // Передаем правильный источник
       voice,
       chunkSeconds: s.chunkSeconds ?? 4.0,
       translation: translation,
       subtitleOnly: s.subtitleOnly ?? false,
       glossary: s.glossary ?? "",
-      ttsEngine: engine,
+      ttsEngine: engine
     });
     
     if (!res?.ok) throw new Error(res?.error || 'Offscreen-документ не запустил захват');
+
+    // Попап в режиме экрана закрыт, поэтому громкость применяем здесь
+    const { transVol = 100, origVol = 100 } = await chrome.storage.local.get(['transVol', 'origVol']);
+    await sendToOffscreen({ type: 'set-volume', transVol: transVol / 100, origVol: origVol / 100 }, 1).catch(() => {});
+
     return { ok: true };
   } catch (err) {
     await stopTranslation();
@@ -124,6 +165,9 @@ async function stopTranslation() {
     await new Promise(r => setTimeout(r, 200));
   }
   
+  // Окно захвата экрана (если открыто) должно освободить захват и закрыться
+  chrome.runtime.sendMessage({ target: 'screen-capture', type: 'stop' }).catch(() => {});
+
   // Отправляем команду панели на странице, чтобы она переключилась в режим "Play"
   if (tabId) {
       chrome.tabs.sendMessage(tabId, { target: 'content', type: 'update-status', active: false }).catch(() => {});
@@ -139,22 +183,77 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
   (async () => {
     switch (msg.type) {
-      case 'start':
-        return startTranslation(msg);
+      case 'start': {
+        // Из попапа вкладка приходит без streamId: получаем его здесь.
+        let streamId = msg.streamId;
+        const source = msg.captureSource ?? 'tab';
+        if (!streamId && source === 'tab') {
+          streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: msg.tabId });
+        }
+        return startTranslation({ tabId: msg.tabId, streamId, captureSource: source });
+      }
       case 'stop':
         await stopTranslation();
         return { ok: true };
       case 'start-from-content':
         try {
-          // Берем ID вкладки прямо из сообщения, которое прислал content.js
           const tabId = _sender.tab.id; 
           const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tabId });
-          return await startTranslation({ tabId, streamId });
+          return await startTranslation({ tabId, streamId, captureSource: 'tab' }); // <--- ДОБАВИТЬ
         } catch (err) {
           return { ok: false, error: err.message };
         }
-	  case 'capture-ended': 
-        await stopTranslation();
+      case 'start-screen-capture':
+        // Захват экрана держит окно screen-capture (оно присылает PCM в offscreen).
+        // Ответ уходит окну, когда offscreen поднял воспроизведение и сокет (или вернул ошибку).
+        try {
+          return await startTranslation({
+            tabId: msg.tabId ?? null,
+            streamId: null,
+            captureSource: 'screen',
+          });
+        } catch (err) {
+          return { ok: false, error: String(err?.message ?? err) };
+        }
+      case 'transcript-add': {
+        const entry = cleanEntry(msg.entry);
+        if (!entry) return { ok: false };
+        await logOp((es) => {
+          es.push(entry);
+          if (es.length > LOG_MAX) es.splice(0, es.length - LOG_MAX);
+          return es;
+        });
+        notifyLog({ type: 'add', entry });
+        return { ok: true };
+      }
+      case 'transcript-get': {
+        await logQueue;
+        const stored = (await chrome.storage.local.get(LOG_KEY))[LOG_KEY];
+        return { ok: true, entries: Array.isArray(stored) ? stored : [] };
+      }
+      case 'transcript-clear':
+        await logOp(() => []);
+        notifyLog({ type: 'clear' });
+        return { ok: true };
+      case 'transcript-star':
+        await logOp((es) => {
+          const e = es.find((x) => x.id === msg.id);
+          if (e) e.starred = !!msg.starred;
+          return es;
+        });
+        notifyLog({ type: 'star', id: msg.id, starred: !!msg.starred });
+        return { ok: true };
+      case 'screen-error':
+        // Ошибка окна захвата: показываем в попапе (статус) и значком «!» на иконке
+        if (!(await getState()).active) {
+          await setState({ ...IDLE, status: 'error', detail: msg.detail ?? '' });
+          chrome.action.setBadgeText({ text: '!' });
+          chrome.action.setBadgeBackgroundColor({ color: '#d93025' });
+        }
+        return { ok: true };
+      case 'capture-ended':
+        // Пользователь нажал «Прекратить доступ» или источник пропал
+        if ((await getState()).active) await stopTranslation();
         return { ok: true };
       case 'fatal-error':
         await stopTranslation();
@@ -194,8 +293,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'clear-badge':
         chrome.action.setBadgeText({ text: '' });
         return { ok: true };
-      case 'set-volume':
-        await sendToOffscreen({ type: 'set-volume', transVol: msg.transVol, origVol: msg.origVol });
+      case 'set-volume': {
+        if (await hasOffscreen()) {
+          try { await sendToOffscreen({ type: 'set-volume', transVol: msg.transVol, origVol: msg.origVol }, 1); } catch {}
+        }
         const stateForVol = await getState();
         if (stateForVol.tabId) {
             chrome.tabs.sendMessage(stateForVol.tabId, { 
@@ -205,6 +306,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             }).catch(() => {});
         }
         return { ok: true };
+      }
       case 'set-voice': {
         const { ttsEngine } = await chrome.storage.local.get('ttsEngine');
         if (ttsEngine === 'xtts') {
@@ -218,7 +320,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         return { ok: true };
       }
-      case 'update-sub-settings':
+      case 'update-sub-settings': {
         // Отправляем настройки на активную вкладку в content.js
         const currentState = await getState();
         if (currentState.active && currentState.tabId) {
@@ -227,11 +329,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             type: 'update-sub-settings', 
             show: msg.show, 
             size: msg.size, 
-			opacity: msg.opacity, 
+            opacity: msg.opacity, 
             color: msg.color      
           }).catch(() => {});
         }
         return { ok: true };
+      }
       case 'update-translation-mode':
         chrome.action.setBadgeText({ text: '' });
         if ((await getState()).active && (await hasOffscreen())) {
@@ -264,15 +367,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await chrome.storage.local.set({ keepAlive: msg.value });
         return { ok: true };        
       // --- ВОТ СЮДА ДОБАВЛЯЕМ НОВЫЙ КЕЙС ---
-      case 'show-subtitle':
+      case 'show-subtitle': {
         const state = await getState();
         if (state.active && state.tabId) {
             chrome.tabs.sendMessage(state.tabId, { target: 'content', type: 'subtitle', text: msg.text }).catch(() => {});
         }
         return { ok: true };
+      }
       case 'get-state':
         return await getState();
-      // -------------------------------------
 
       default:
         return { ok: false, error: `unknown type ${msg.type}` };
@@ -287,9 +390,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // Автоматически останавливаем захват, если пользователь переключил вкладку
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
   const state = await getState();
-  if (state.active && state.tabId !== activeInfo.tabId) {
+  // Если активен захват экрана, не останавливаем перевод при смене вкладок
+  if (state.active && state.captureSource !== 'screen' && state.tabId !== activeInfo.tabId) {
     const { keepAlive } = await chrome.storage.local.get('keepAlive');
-    if (keepAlive === false) { // не задано = включено (как галочка в попапе по умолчанию)
+    if (!(keepAlive ?? true)) { // по умолчанию как в попапе: true
       console.log("Смена вкладки: останавливаем перевод.");
       await stopTranslation();
     }

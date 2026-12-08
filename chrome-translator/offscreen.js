@@ -22,9 +22,22 @@ const MAX_BACKLOG = 8.0;      // Если отстали на 8 сек — сб�
 const DUCK_LEVEL = 0.15;      // Приглушение оригинала (15% от текущей громкости)
 const DUCK_RELEASE_MS = 350;  // Задержка перед возвратом звука (чтобы не «качало»)
 
+// --- Режим «экран»: защита от петли ---
+// Системный звук (loopback) включает всё, что играет Chrome, в том числе озвучку перевода.
+// Если включить флаг, пока играет озвучка, чанки на сервер не отправляются (петля исключена,
+// но речь оригинала в эти моменты тоже не переводится). По умолчанию выключено.
+const SCREEN_GATE_WHILE_TTS = false;
+const TTS_TAIL_MS = 400;
+
 let currentTranslation = { mode: 'local' };
 let ctx = null;
 let stream = null;
+let captureMode = 'tab';     // 'tab' | 'screen'
+let sessionId = 0;           // метка сессии для конспекта
+let lastLogged = { text: '', at: 0 };
+const loggedKeysSeen = new Set();
+let pcmChannel = null;       // режим экрана: PCM приходит из окна screen-capture
+const PCM_CHANNEL = 'synclingua-pcm';
 let workletNode = null;
 let originalGain = null;
 let translationGain = null;
@@ -61,11 +74,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         preferredVoice = msg.voice ?? null;
         preferredChunkSeconds = msg.chunkSeconds ?? 4.0;
         currentTranslation = msg.translation || { mode: 'local' };
-		currentSubtitleOnly = msg.subtitleOnly ?? false;
-		currentGlossary = msg.glossary ?? "";
-		currentTtsEngine = msg.ttsEngine ?? "piper";
-        await startCapture(msg.streamId);
-      } 
+        currentSubtitleOnly = msg.subtitleOnly ?? false;
+        currentGlossary = msg.glossary ?? "";
+        currentTtsEngine = msg.ttsEngine ?? "piper";
+        await startCapture(msg.streamId, msg.captureSource ?? 'tab');
+      }
       else if (msg.type === 'stop-capture') await stopCapture();
       else if (msg.type === 'set-voice') {
         preferredVoice = msg.voice;
@@ -135,50 +148,95 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 // ------------------------------------------------------------ захват
-async function startCapture(streamId) {
-  if (active) await stopCapture();
-
-  // Стрим вкладки по streamId, полученному в popup
-  stream = await navigator.mediaDevices.getUserMedia({
+// Вкладка: оставлено ровно как было (работает).
+async function getTabStream(streamId) {
+  return navigator.mediaDevices.getUserMedia({
     audio: {
-      mandatory: { chromeMediaSource: 'tab', chromeMediaSourceId: streamId },
+      chromeMediaSource: 'tab',
+      chromeMediaSourceId: streamId,
     },
     video: false,
   });
+}
 
-  // Вкладка закрылась / захват оборвался -> просим background всё остановить
-  stream.getAudioTracks()[0]?.addEventListener('ended', () => {
-    chrome.runtime.sendMessage({ target: 'background', type: 'capture-ended' }).catch(() => {});
+function describeCaptureError(err, isScreen) {
+  const what = isScreen ? 'экран' : 'вкладку';
+  switch (err?.name) {
+    case 'NotAllowedError':
+      return `Chrome не дал доступ к захвату (${what}). Выберите источник заново.`;
+    case 'AbortError':
+      return `Chrome не смог запустить захват (${what}). Выберите источник заново.`;
+    case 'NotReadableError':
+      return `Источник (${what}) занят или недоступен. Выберите его заново.`;
+    default:
+      return `Не удалось захватить ${what} (${err?.name ?? 'Error'}${err?.message ? ': ' + err.message : ''}).`;
+  }
+}
+
+function releaseStream() {
+  if (!stream) return;
+  stream.getTracks().forEach((t) => {
+    t.onended = null;
+    try { t.stop(); } catch { /* ignore */ }
   });
+  stream = null;
+}
 
-  ctx = new AudioContext(); // родная частота устройства: оригинал играет без потери качества
+async function startCapture(streamId, captureSource) {
+  if (active) await stopCapture();
+
+  const isScreen = captureSource === 'screen';
+  captureMode = isScreen ? 'screen' : 'tab';
+  sessionId = Date.now();
+
+  // Вкладка: захват делаем здесь. Экран: stream принадлежит окну screen-capture
+  // (Chrome привязывает его к кадру, вызвавшему выбор экрана), поэтому здесь его открыть нельзя.
+  // Окно само переводит звук в PCM 16 кГц и присылает сюда через BroadcastChannel.
+  if (!isScreen) {
+    if (!streamId) throw new Error('Не получен идентификатор источника (streamId).');
+    try {
+      stream = await getTabStream(streamId);
+    } catch (err) {
+      console.error('[offscreen] Ошибка getUserMedia:', err);
+      throw new Error(describeCaptureError(err, false));
+    }
+    if (!stream.getAudioTracks().length) {
+      releaseStream();
+      throw new Error('В выбранном источнике нет звука.');
+    }
+  }
+
+  ctx = new AudioContext(); // родная частота устройства
   await ctx.resume();
-  await ctx.audioWorklet.addModule('audio-processor.js');
 
-  const source = ctx.createMediaStreamSource(stream);
-
-  // 1) Оригинал. tabCapture глушит вкладку для пользователя, поэтому
-  //    возвращаем звук в динамики сами.
   originalGain = ctx.createGain();
-  originalGain.gain.value = ORIGINAL_GAIN;
-  source.connect(originalGain).connect(ctx.destination);
-
-  // 2) Перевод идёт в тот же destination (микшируется с оригиналом)
   translationGain = ctx.createGain();
   translationGain.gain.value = TRANSLATION_GAIN;
   translationGain.connect(ctx.destination);
 
-  // 3) Ветка для сервера: downmix в моно (channelCountMode: 'explicit') -> worklet
-  workletNode = new AudioWorkletNode(ctx, 'pcm16-processor', {
-    channelCount: 1,
-    channelCountMode: 'explicit',
-    processorOptions: { targetRate: TARGET_RATE, chunkMs: CHUNK_MS },
-  });
-  workletNode.port.onmessage = (e) => sendChunk(e.data);
-  source.connect(workletNode);
-  // Выход worklet тихий (мы в него ничего не пишем); подключение к destination
-  // гарантирует, что браузер не «выключит» ноду как неиспользуемую.
-  workletNode.connect(ctx.destination);
+  if (isScreen) {
+    // Оригинал играет из системы сам: никуда не подключаем (иначе эхо).
+    originalGain.gain.value = 0;
+    pcmChannel = new BroadcastChannel(PCM_CHANNEL);
+    pcmChannel.onmessage = (e) => { if (active) sendChunk(e.data); };
+  } else {
+    await ctx.audioWorklet.addModule('audio-processor.js');
+    const source = ctx.createMediaStreamSource(stream);
+
+    // Вкладка: tabCapture глушит звук вкладки, возвращаем его сами.
+    originalGain.gain.value = ORIGINAL_GAIN;
+    source.connect(originalGain).connect(ctx.destination);
+
+    // Ветка для сервера: downmix в моно -> worklet
+    workletNode = new AudioWorkletNode(ctx, 'pcm16-processor', {
+      channelCount: 1,
+      channelCountMode: 'explicit',
+      processorOptions: { targetRate: TARGET_RATE, chunkMs: CHUNK_MS },
+    });
+    workletNode.port.onmessage = (e) => sendChunk(e.data);
+    source.connect(workletNode);
+    workletNode.connect(ctx.destination); // тихий выход, чтобы нода не «выключилась»
+  }
 
   active = true;
   nextPlayTime = 0;
@@ -205,8 +263,8 @@ async function stopCapture() {
     workletNode.disconnect();
     workletNode = null;
   }
-  stream?.getTracks().forEach((t) => t.stop()); // звук вкладки возвращается в норму
-  stream = null;
+  releaseStream(); // звук вкладки возвращается в норму
+  if (pcmChannel) { pcmChannel.onmessage = null; pcmChannel.close(); pcmChannel = null; }
   if (ctx && ctx.state !== 'closed') await ctx.close().catch(() => {});
   ctx = originalGain = translationGain = null;
   playChain = Promise.resolve();
@@ -274,7 +332,8 @@ async function connectWs() {
 
 function sendChunk(buffer) {
   if (!ws || ws.readyState !== WebSocket.OPEN) return; 
-  if (ws.bufferedAmount > MAX_BUFFERED) return;         
+  if (ws.bufferedAmount > MAX_BUFFERED) return;
+  if (SCREEN_GATE_WHILE_TTS && captureMode === 'screen' && ttsIsPlaying()) return;
   ws.send(buffer); // Отправляем сырые байты, сервер уже умеет их принимать!
 }
 
@@ -298,6 +357,7 @@ function handleServerMessage(raw) {
   }
   switch (msg.type) {
     case 'audio':
+      logFieldsOnce(msg);
       // ДОБАВЛЯЕМ .catch(), чтобы ошибка не ломала всю очередь
       playChain = playChain
         .then(() => playMp3(msg.data, msg.seq))
@@ -305,6 +365,7 @@ function handleServerMessage(raw) {
         
       if (msg.text) {
           chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text }).catch(() => {});
+          logPhrase(msg);
       }
       break;
     case 'error':
@@ -330,6 +391,10 @@ function handleServerMessage(raw) {
     case 'subtitle':
       if (msg.text) {
           chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text }).catch(() => {});
+          if (msg.type === 'subtitle') {
+            logFieldsOnce(msg);
+            logPhrase(msg);
+          }
       }
       break;    
     case 'srt-data':
@@ -353,11 +418,54 @@ function handleServerMessage(raw) {
   }
 }
 
+// ------------------------------------------------------------ конспект
+// Каждая фраза уходит в background (он хранит журнал), оттуда её показывает окно «Конспект».
+// Текст оригинала берётся из любого из этих полей сообщения сервера, если сервер его присылает.
+const ORIGINAL_KEYS = ['original', 'original_text', 'source_text', 'text_original', 'orig', 'transcript', 'src_text', 'text_src'];
+
+function logFieldsOnce(msg) {
+  // Один раз на тип сообщения пишем в консоль список полей: видно, есть ли в нём оригинал.
+  if (loggedKeysSeen.has(msg.type)) return;
+  loggedKeysSeen.add(msg.type);
+  console.info(`[offscreen] поля сообщения "${msg.type}":`, Object.keys(msg).filter((k) => k !== 'data').join(', '));
+}
+
+function pickOriginal(msg) {
+  for (const k of ORIGINAL_KEYS) {
+    if (typeof msg[k] === 'string' && msg[k].trim()) return msg[k].trim();
+  }
+  return '';
+}
+
+function logPhrase(msg) {
+  const text = String(msg.text ?? '').trim();
+  if (!text) return;
+  const now = Date.now();
+  if (text === lastLogged.text && now - lastLogged.at < 2500) return; // дубль (audio + subtitle)
+  lastLogged = { text, at: now };
+
+  const entry = {
+    id: now.toString(36) + Math.random().toString(36).slice(2, 7),
+    t: now,
+    session: sessionId || now,
+    seq: msg.seq ?? null,
+    text,
+    original: pickOriginal(msg),
+    starred: false,
+  };
+  chrome.runtime.sendMessage({ target: 'background', type: 'transcript-add', entry }).catch(() => {});
+}
+
 // ------------------------------------------------------------ воспроизведение
 // --- НОВАЯ ФУНКЦИЯ ДЛЯ ПРИГЛУШЕНИЯ ---
 let scheduled = new Set();
 let ducked = false;
 let duckTimer = null;
+let ttsQuietUntil = 0;
+
+function ttsIsPlaying() {
+  return scheduled.size > 0 || performance.now() < ttsQuietUntil;
+}
 
 function applyOriginalGain() {
   if (!originalGain || !ctx) return;
@@ -483,6 +591,7 @@ async function playMp3(b64, seq) {
   
   src.onended = () => {
     scheduled.delete(src);
+    ttsQuietUntil = performance.now() + TTS_TAIL_MS;
     if (scheduled.size === 0) setDuck(false); // Возвращаем звук, только когда всё доиграло
   };
 

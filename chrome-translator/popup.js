@@ -241,9 +241,17 @@ startBtn.addEventListener('click', async () => {
       return;
     }
 
-    // Вкладка: streamId получит background (там же, где и для кнопки на странице).
+    // Вкладка: streamId берём прямо здесь. Попап открыт по клику на иконку, поэтому расширение
+    // точно «вызвано» на этой вкладке (activeTab). Если не вышло, запасной путь: background
+    // получит streamId сам; ошибка тогда вернётся и будет показана в статусе попапа.
+    let streamId;
+    try {
+      streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+    } catch (err) {
+      console.warn('[popup] getMediaStreamId не удался, пробую через background:', err);
+    }
     const res = await chrome.runtime.sendMessage({
-      target: 'background', type: 'start', tabId: tab.id, captureSource: 'tab'
+      target: 'background', type: 'start', tabId: tab.id, streamId, captureSource: 'tab'
     });
     if (!res?.ok) throw new Error(res?.error || 'Не удалось запустить');
   } catch (err) {

@@ -39,6 +39,7 @@ const loggedKeysSeen = new Set();
 let pcmChannel = null;       // режим экрана: PCM приходит из окна screen-capture
 const PCM_CHANNEL = 'synclingua-pcm';
 let workletNode = null;
+let levelTimer = null;       // следит, что из источника идёт не нулевой сигнал
 let originalGain = null;
 let translationGain = null;
 let ws = null;
@@ -149,21 +150,66 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // ------------------------------------------------------------ захват
 // Вкладка: оставлено ровно как было (работает).
+// Сначала документированная форма с mandatory: она гарантированно привязывается к вкладке.
+// Плоский синтаксис Chrome мог молча «не заметить» и открыть микрофон по умолчанию (без ошибки):
+// отсюда «шип» и тишина на сервере. Плоский оставлен как запасной вариант; ошибки доступа не маскируем.
 async function getTabStream(streamId) {
-  return navigator.mediaDevices.getUserMedia({
-    audio: {
-      chromeMediaSource: 'tab',
-      chromeMediaSourceId: streamId,
-    },
-    video: false,
-  });
+  const src = { chromeMediaSource: 'tab', chromeMediaSourceId: streamId };
+  try {
+    return await navigator.mediaDevices.getUserMedia({ audio: { mandatory: src }, video: false });
+  } catch (err) {
+    if (!['OverconstrainedError', 'TypeError', 'NotFoundError'].includes(err?.name)) throw err;
+    console.warn('[offscreen] mandatory не принят, пробую плоский синтаксис:', err);
+    return navigator.mediaDevices.getUserMedia({ audio: { ...src }, video: false });
+  }
+}
+
+// Диагностика: если Chrome вместо вкладки открыл микрофон, это видно по deviceId 'default'.
+function checkTabTrack(track) {
+  const st = track?.getSettings?.() ?? {};
+  console.info('[offscreen] Дорожка захвата вкладки:', { label: track?.label, deviceId: st.deviceId, sampleRate: st.sampleRate, channelCount: st.channelCount });
+  if (st.deviceId === 'default' || st.deviceId === 'communications') {
+    throw new Error('Chrome открыл микрофон вместо звука вкладки. Обновите страницу вкладки (F5) и запустите снова.');
+  }
+}
+
+// Если из источника 8 секунд подряд идёт абсолютная тишина, пишем об этом в статус попапа.
+function startLevelWatch(source) {
+  stopLevelWatch();
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser); // выход не подключаем: анализатор работает и так
+  const buf = new Float32Array(analyser.fftSize);
+  const t0 = performance.now();
+  let heard = false, warned = false;
+  levelTimer = setInterval(() => {
+    analyser.getFloatTimeDomainData(buf);
+    let peak = 0;
+    for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > peak) peak = v; }
+    if (peak > 0.0005) {
+      if (!heard) console.info('[offscreen] Звук из источника есть, пик:', peak.toFixed(4));
+      heard = true;
+      if (warned) { warned = false; report('running', ''); }
+    } else if (!heard && !warned && performance.now() - t0 > 8000) {
+      warned = true;
+      console.warn('[offscreen] Источник отдаёт абсолютную тишину уже 8 секунд.');
+      report('running', 'Из вкладки идёт тишина: звук включён, видео не на паузе?');
+    }
+  }, 500);
+}
+
+function stopLevelWatch() {
+  clearInterval(levelTimer);
+  levelTimer = null;
 }
 
 function describeCaptureError(err, isScreen) {
   const what = isScreen ? 'экран' : 'вкладку';
   switch (err?.name) {
     case 'NotAllowedError':
-      return `Chrome не дал доступ к захвату (${what}). Выберите источник заново.`;
+      return isScreen
+        ? `Chrome не дал доступ к захвату (${what}). Выберите источник заново.`
+        : 'Chrome не дал доступ к звуку вкладки. Откройте нужную вкладку, нажмите значок расширения на ней и запустите снова.';
     case 'AbortError':
       return `Chrome не смог запустить захват (${what}). Выберите источник заново.`;
     case 'NotReadableError':
@@ -204,6 +250,12 @@ async function startCapture(streamId, captureSource) {
       releaseStream();
       throw new Error('В выбранном источнике нет звука.');
     }
+    try {
+      checkTabTrack(stream.getAudioTracks()[0]);
+    } catch (err) {
+      releaseStream();
+      throw err;
+    }
   }
 
   ctx = new AudioContext(); // родная частота устройства
@@ -236,6 +288,7 @@ async function startCapture(streamId, captureSource) {
     workletNode.port.onmessage = (e) => sendChunk(e.data);
     source.connect(workletNode);
     workletNode.connect(ctx.destination); // тихий выход, чтобы нода не «выключилась»
+    startLevelWatch(source);
   }
 
   active = true;
@@ -263,6 +316,7 @@ async function stopCapture() {
     workletNode.disconnect();
     workletNode = null;
   }
+  stopLevelWatch();
   releaseStream(); // звук вкладки возвращается в норму
   if (pcmChannel) { pcmChannel.onmessage = null; pcmChannel.close(); pcmChannel = null; }
   if (ctx && ctx.state !== 'closed') await ctx.close().catch(() => {});

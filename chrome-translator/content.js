@@ -241,8 +241,12 @@ if (window.__syncLinguaInjected) {
 
         document.getElementById('scp-close').addEventListener('click', () => {
             controlPanel.classList.add('hidden');
-            // Запоминаем, что пользователь закрыл панель
-            chrome.storage.local.set({ pipHidden: true });
+            // Безопасно сохраняем настройку
+            try {
+                chrome.storage.local.set({ pipHidden: true });
+            } catch (e) {
+                console.warn("Контекст расширения обновлен, перезагрузите страницу.");
+            }
         });
 
         // Drag & Drop для панели
@@ -350,28 +354,31 @@ if (window.__syncLinguaInjected) {
         }
     });
 
+    // Вспомогательная функция для запроса статуса (безопасная)
+    function requestStatus() {
+        try {
+            chrome.runtime.sendMessage({ target: 'background', type: 'get-state' }, (state) => {
+                // Проверяем, не устарел ли контекст (защита от ошибки)
+                if (chrome.runtime.lastError) {
+                    return; // Игнорируем, если расширение было обновлено
+                }
+                updatePanelStatus(state ? state.active : false);
+            });
+        } catch (e) {
+            console.warn("Контекст расширения обновлен, перезагрузите страницу (F5).");
+        }
+    }
+
     // ЗАПУСК
     waitForPlayerAndInit();
     createControlPanel();
-
-    // Спрашиваем у фона реальный статус перевода при загрузке страницы
-    chrome.runtime.sendMessage({ target: 'background', type: 'get-state' }, (state) => {
-        if (state) {
-            updatePanelStatus(state.active);
-        } else {
-            updatePanelStatus(false);
-        }
-    });
+    requestStatus(); // Вызываем при загрузке
 
     window.addEventListener('yt-navigate-finish', () => {
         if (subtitleDiv) { subtitleDiv.remove(); subtitleDiv = null; }
         if (controlPanel) { controlPanel.remove(); controlPanel = null; }
         waitForPlayerAndInit();
         createControlPanel();
-        
-        // При переходе на новое видео тоже спрашиваем статус
-        chrome.runtime.sendMessage({ target: 'background', type: 'get-state' }, (state) => {
-            if (state) updatePanelStatus(state.active);
-        });
+        requestStatus(); // Вызываем при переходе на новое видео
     });
 }

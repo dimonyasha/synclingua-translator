@@ -36,6 +36,7 @@ const xttsWarning = document.getElementById('xtts-warning');
 const uploadBtn = document.getElementById('upload-voice-btn');
 const uploadInput = document.getElementById('upload-voice-input');
 const XTTS_WARNING_DEFAULT = xttsWarning.textContent;
+const captureSource = document.getElementById('capture-source');
 
 
 const STATUS_TEXT = {
@@ -55,18 +56,21 @@ function render(state = { active: false, status: 'idle', detail: '', tabId: null
   if (state.active && !isCurrentTab) {
     statusEl.textContent = 'Работает на другой вкладке';
   } else {
-    statusEl.textContent = [STATUS_TEXT[state.status] ?? state.status, state.detail]
-      .filter(Boolean).join(' — ');
+    const base = (state.status === 'running' && state.captureSource === 'screen')
+      ? 'Работает: слушаю системный звук'
+      : (STATUS_TEXT[state.status] ?? state.status);
+    statusEl.textContent = [base, state.detail].filter(Boolean).join(' — ');
   }
 }
 
 // --- Восстановление настроек ---
-chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'subOpacity', 'subColor', 'chunkSeconds', 'keepAlive', 'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl', 'subtitleOnly', 'autoFallback', 'glossary', 'ttsEngine', 'xttsVoice', 'voice'], (res) => {
+chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'subOpacity', 'subColor', 'chunkSeconds', 'keepAlive', 'transMode', 'cloudUrl', 'cloudKey', 'cloudModel', 'cloudVerifySsl', 'subtitleOnly', 'autoFallback', 'glossary', 'ttsEngine', 'xttsVoice', 'voice', 'captureSource'], (res) => {
   const savedEngine = res.ttsEngine ?? 'piper';
   document.getElementById('tts-engine').value = savedEngine;
   if (res.voice && [...voiceSelect.options].some((o) => o.value === res.voice)) voiceSelect.value = res.voice;
   updateTtsBlock(savedEngine);
   // Небольшая задержка, чтобы DOM успел прогрузиться */
+  captureSource.value = res.captureSource ?? 'tab';
   autoFallback.checked = res.autoFallback ?? false;
   transVol.value = res.transVol ?? 100;
   origVol.value = res.origVol ?? 100;
@@ -145,6 +149,10 @@ showSubs.addEventListener('change', () => {
   chrome.runtime.sendMessage({ target: 'background', type: 'update-sub-settings', show: showSubs.checked, size: subSize.value });
 });
 
+captureSource.addEventListener('change', () => {
+  chrome.storage.local.set({ captureSource: captureSource.value });
+});
+
 // Замена существующего обработчика размера субтитров на этот:
 subSize.addEventListener('change', () => {
   chrome.storage.local.set({ subSize: subSize.value });
@@ -202,21 +210,44 @@ startBtn.addEventListener('click', async () => {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) throw new Error('Не найдена активная вкладка');
-    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
-    
-    // Принудительно сохраняем галочки перед стартом
-    await chrome.storage.local.set({ 
-        subtitleOnly: subtitleOnly.checked,
-        autoFallback: autoFallback.checked,
-        glossary: glossaryText.value		
+
+    const source = captureSource.value;
+
+    // Настройки сохраняем ДО ветвления: в режиме экрана попап закроется сразу после этого.
+    await chrome.storage.local.set({
+      subtitleOnly: subtitleOnly.checked,
+      autoFallback: autoFallback.checked,
+      glossary: glossaryText.value,
+      captureSource: source
     });
-    
-    const res = await chrome.runtime.sendMessage({ target: 'background', type: 'start', tabId: tab.id, streamId });
+
+    if (source === 'screen') {
+      // Окно выбора экрана забирает фокус и закрывает попап, поэтому выбор делает отдельное окно.
+      const helperUrl = chrome.runtime.getURL('screen-capture.html');
+      const found = await chrome.tabs.query({ url: helperUrl + '*' });
+      const existing = found.filter((t) => !t.url.includes('mode=log')); // окно конспекта не считаем
+      if (existing.length) {
+        await chrome.windows.update(existing[0].windowId, { focused: true });
+      } else {
+        await chrome.windows.create({
+          url: `screen-capture.html?tabId=${tab.id}`,
+          type: 'popup',
+          width: 560,
+          height: 760,
+          focused: true
+        });
+      }
+      window.close();
+      return;
+    }
+
+    // Вкладка: streamId получит background (там же, где и для кнопки на странице).
+    const res = await chrome.runtime.sendMessage({
+      target: 'background', type: 'start', tabId: tab.id, captureSource: 'tab'
+    });
     if (!res?.ok) throw new Error(res?.error || 'Не удалось запустить');
-    
-    sendVolumeSettings();
-    
   } catch (err) {
+    startBtn.disabled = false;
     render({ active: false, status: 'error', detail: err.message });
   }
 });
@@ -224,6 +255,25 @@ startBtn.addEventListener('click', async () => {
 stopBtn.addEventListener('click', async () => {
   stopBtn.disabled = true;
   await chrome.runtime.sendMessage({ target: 'background', type: 'stop' });
+});
+
+// Кнопка «Конспект»: журнал услышанных фраз и перевода (работает и для вкладки, и для экрана)
+const openLogBtn = document.createElement('button');
+openLogBtn.type = 'button';
+openLogBtn.id = 'open-log';
+openLogBtn.textContent = 'Открыть конспект (фразы и перевод)';
+openLogBtn.style.cssText = 'width:100%;margin-top:8px;padding:7px;font-size:12px;background:transparent;color:var(--muted);border:1px solid var(--field);font-weight:500;';
+downloadSrtBtn.insertAdjacentElement('afterend', openLogBtn);
+
+openLogBtn.addEventListener('click', async () => {
+  const helperUrl = chrome.runtime.getURL('screen-capture.html');
+  const found = (await chrome.tabs.query({ url: helperUrl + '*' })).filter((t) => t.url.includes('mode=log'));
+  if (found.length) {
+    await chrome.windows.update(found[0].windowId, { focused: true });
+  } else {
+    await chrome.windows.create({ url: 'screen-capture.html?mode=log', type: 'popup', width: 560, height: 760, focused: true });
+  }
+  window.close();
 });
 
 downloadSrtBtn.addEventListener('click', () => {
@@ -421,6 +471,7 @@ chrome.runtime.onMessage.addListener((msg) => {
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
     }
+});
 
 // Проверка статуса сервера при открытии окна
 fetch(`${SERVER_HTTP}/voices`, { cache: 'no-store' })
@@ -431,4 +482,3 @@ fetch(`${SERVER_HTTP}/voices`, { cache: 'no-store' })
   .catch(() => {
     document.getElementById('server-offline').style.display = 'block';
   });
-});

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<title>SyncLingua: звук экрана</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  /* Тёмная тема: палитра попапа расширения (по умолчанию) */
+  :root, :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg:#17171d; --panel:#22222b; --field:#2f2f3b; --line:#343442; --hover:#2a2a35;
+    --fg:#f2f2f7; --muted:#9a9aab; --time:#85859a;
+    --accent:#6573d9; --accent-soft:#2b2f5c; --accent-text:#c3caff;
+    --ok:#43a661; --err:#e5534f; --star:#ffa726;
+    --c-yellow:#ffd166; --c-green:#7ddf9b; --c-blue:#8ab4ff; --c-pink:#ff9ec4;
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --bg:#f4f5f9; --panel:#ffffff; --field:#e9ebf2; --line:#d8dbe6; --hover:#eceef5;
+    --fg:#1b1c22; --muted:#5b5e6e; --time:#737688;
+    --accent:#4452c4; --accent-soft:#e4e7fb; --accent-text:#2c3aa8;
+    --ok:#1d7a3e; --err:#c62828; --star:#b86e00;
+    --c-yellow:#8a5a00; --c-green:#1d7a3e; --c-blue:#2748c9; --c-pink:#b0125a;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.5 "Segoe UI", system-ui, sans-serif; display: flex; flex-direction: column; }
+  [hidden] { display: none !important; }
+
+  /* ---- верх: состояние захвата ---- */
+  .top { padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .top-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .status { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+  [data-kind="ok"] .dot { background: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 22%, transparent); }
+  [data-kind="error"] .dot { background: var(--err); }
+  [data-kind="busy"] .dot { background: var(--accent); }
+  h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  [data-kind="ok"] h1 { color: var(--ok); }
+  [data-kind="error"] h1 { color: var(--err); }
+  .actions { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  #detail { margin: 6px 0 0; color: var(--muted); font-size: 13px; white-space: pre-wrap; word-break: break-word; }
+  [data-kind="error"] #detail { color: var(--fg); }
+  #timer { color: var(--muted); font-size: 12px; }
+  .tip { margin: 8px 0 0; color: var(--muted); font-size: 12.5px; }
+
+  button { font: inherit; font-size: 13px; padding: 5px 11px; border-radius: 7px; border: 1px solid var(--line); background: var(--field); color: var(--fg); cursor: pointer; }
+  button:hover:not(:disabled) { background: var(--hover); border-color: var(--muted); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.1); background: var(--accent); border-color: var(--accent); }
+  button[aria-pressed="true"]:not(.sw) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+  #fStar[aria-pressed="true"] { background: color-mix(in srgb, var(--star) 18%, transparent); border-color: var(--star); color: var(--star); }
+  button:disabled { opacity: .4; cursor: default; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* ---- конспект ---- */
+  .log { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
+  .bar { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .barrow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .barrow .sep { flex: 1; }
+  .lbl { color: var(--muted); font-size: 12px; }
+  input[type="search"] { flex: 1 1 160px; min-width: 120px; font: inherit; font-size: 13px; padding: 5px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--field); color: var(--fg); }
+  input[type="search"]::placeholder { color: var(--muted); }
+
+  .swatches { display: flex; gap: 6px; align-items: center; }
+  .sw { width: 22px; height: 22px; padding: 0; border-radius: 50%; border: 1px solid var(--line); }
+  .sw[data-c="auto"] { background: linear-gradient(135deg, var(--fg) 50%, var(--muted) 50%); }
+  .sw[data-c="yellow"] { background: var(--c-yellow); }
+  .sw[data-c="green"] { background: var(--c-green); }
+  .sw[data-c="blue"] { background: var(--c-blue); }
+  .sw[data-c="pink"] { background: var(--c-pink); }
+  .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--accent); }
+  #theme { min-width: 34px; }
+
+  #list { flex: 1; overflow-y: auto; padding: 0 14px 12px; --fs: 15px; --trans: var(--fg); }
+  #list[data-tcolor="yellow"] { --trans: var(--c-yellow); }
+  #list[data-tcolor="green"] { --trans: var(--c-green); }
+  #list[data-tcolor="blue"] { --trans: var(--c-blue); }
+  #list[data-tcolor="pink"] { --trans: var(--c-pink); }
+  .divider { margin: 14px 0 4px; color: var(--muted); font-size: 12px; display: flex; align-items: center; gap: 8px; }
+  .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+  .entry { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: var(--fs); }
+  .time { color: var(--time); font-size: .8em; font-variant-numeric: tabular-nums; padding-top: .25em; }
+  .orig { color: var(--muted); }
+  .trans { color: var(--trans); word-break: break-word; }
+  .orig + .trans { margin-top: 2px; }
+  .acts { display: flex; gap: 2px; opacity: 0; }
+  .entry:hover .acts, .entry:focus-within .acts, .entry.starred .acts { opacity: 1; }
+  .acts button { border: none; background: transparent; padding: 2px 6px; font-size: 1em; line-height: 1.3; color: var(--muted); }
+  .acts button:hover:not(:disabled) { background: var(--hover); }
+  .acts .star[aria-pressed="true"] { color: var(--star); background: transparent; }
+  #list[data-orig="0"] .orig { display: none; }
+  #list[data-trans="0"] .trans { display: none; }
+  #list[data-time="0"] .time { display: none; }
+  #list[data-time="0"] .entry { grid-template-columns: 1fr auto; }
+  .empty { margin: 32px 8px; color: var(--muted); text-align: center; }
+
+  #jump { position: absolute; left: 50%; bottom: 42px; transform: translateX(-50%); background: var(--accent); border-color: var(--accent); color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.4); }
+  .foot { padding: 6px 14px; border-top: 1px solid var(--line); background: var(--panel); color: var(--muted); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap; }
+  #toast { position: fixed; left: 50%; bottom: 52px; transform: translateX(-50%); background: var(--fg); color: var(--bg); padding: 6px 14px; border-radius: 7px; font-size: 13px; opacity: 0; pointer-events: none; transition: opacity .15s; }
+  #toast.show { opacity: .95; }
+  @media (prefers-reduced-motion: reduce) { #toast { transition: none; } }
+</style>
+</head>
+<body>
+
+<header class="top" id="root" data-kind="idle">
+  <div class="top-row">
+    <div class="status"><span class="dot" aria-hidden="true"></span><h1 id="title">Звук экрана</h1></div>
+    <div class="actions">
+      <span id="timer"></span>
+      <button id="go" class="primary" type="button" autofocus>Выбрать экран</button>
+      <button id="stop" type="button" hidden>Остановить перевод</button>
+      <button id="close" type="button">Закрыть</button>
+    </div>
+  </div>
+  <p id="detail"></p>
+  <p class="tip" id="tip">В окне Chrome выберите «Весь экран» и включите «Также предоставить доступ к аудиоданным системы». Звук отдаёт только «Весь экран», окно приложения не подойдёт.</p>
+</header>
+
+<section class="log" aria-label="Конспект">
+  <div class="bar">
+    <div class="barrow">
+      <input id="q" type="search" placeholder="Поиск по фразам" aria-label="Поиск по фразам">
+      <button id="fStar" type="button" aria-pressed="false" title="Показать только отмеченные ★">★ Отмеченные</button>
+    </div>
+    <div class="barrow">
+      <button id="tOrig" type="button" aria-pressed="true" title="Показывать оригинал">Оригинал</button>
+      <button id="tTrans" type="button" aria-pressed="true" title="Показывать перевод">Перевод</button>
+      <button id="tTime" type="button" aria-pressed="true" title="Показывать время">Время</button>
+    </div>
+    <div class="barrow">
+      <span class="lbl">Цвет перевода</span>
+      <div class="swatches" role="group" aria-label="Цвет перевода">
+        <button class="sw" data-c="auto" type="button" aria-pressed="true" title="Авто (по теме)" aria-label="Цвет перевода: авто"></button>
+        <button class="sw" data-c="yellow" type="button" aria-pressed="false" title="Жёлтый" aria-label="Цвет перевода: жёлтый"></button>
+        <button class="sw" data-c="green" type="button" aria-pressed="false" title="Зелёный" aria-label="Цвет перевода: зелёный"></button>
+        <button class="sw" data-c="blue" type="button" aria-pressed="false" title="Голубой" aria-label="Цвет перевода: голубой"></button>
+        <button class="sw" data-c="pink" type="button" aria-pressed="false" title="Розовый" aria-label="Цвет перевода: розовый"></button>
+      </div>
+      <span class="sep"></span>
+      <button id="fsMinus" type="button" title="Меньше шрифт" aria-label="Меньше шрифт">A−</button>
+      <button id="fsPlus" type="button" title="Больше шрифт" aria-label="Больше шрифт">A+</button>
+      <button id="theme" type="button" title="Светлая тема" aria-label="Переключить тему">☀️</button>
+    </div>
+    <div class="barrow">
+      <button id="expTxt" type="button" title="Сохранить то, что сейчас в списке, как .txt">.txt</button>
+      <button id="expMd" type="button" title="Сохранить то, что сейчас в списке, как Markdown">.md</button>
+      <button id="expAnki" type="button" title="Отмеченные ★ как карточки для Anki (оригинал → перевод)">Anki</button>
+      <button id="copyAll" type="button" title="Скопировать то, что сейчас в списке">Копировать</button>
+      <span class="sep"></span>
+      <button id="clear" type="button" title="Удалить весь журнал">Очистить</button>
+    </div>
+  </div>
+  <div id="list" role="log" data-orig="1" data-trans="1" data-time="1"></div>
+  <button id="jump" type="button" hidden>↓ Новые фразы</button>
+  <div class="foot"><span id="count"></span><span id="note"></span></div>
+</section>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<script src="screen-capture.js"></script>
+</body>
+</html>

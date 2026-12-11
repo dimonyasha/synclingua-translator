@@ -44,7 +44,7 @@ from fastapi import UploadFile, File, Request, HTTPException
 
 # Приветственное сообщение с донатом
 print("=" * 60)
-print("SyncLingua Server v1.6.1")
+print("SyncLingua Server v1.9.0")
 print("Проект работает полностью локально. Спасибо, что вы с нами!")
 print("Поддержать разработку: https://boosty.to/dimonyasha")
 print("=" * 60)
@@ -346,6 +346,8 @@ class Session:
         self.ws = ws
         self.pipeline = pipeline
         self.executor = executor
+        self.lang_src = "en" # Язык оригинала (по умолчанию английский)
+        self.lang_tgt = "ru" # Язык перевода (по умолчанию русский)        
         self.format = "pcm16"
         self.buffer = AudioBuffer(DEFAULT_SAMPLE_RATE, 1)
         self.asr_queue: asyncio.Queue = asyncio.Queue(maxsize=10)
@@ -368,6 +370,9 @@ class Session:
         # --- ПРЕДОХРАНИТЕЛЬ ДЛЯ EDGE TTS ---
         self.edge_failures = 0
         self.edge_cooldown_until = 0.0
+        self.lang_src = "en"
+        self.lang_tgt = "ru"
+        self.current_translation_config = {"mode": "local"}         
         # ------------------------------------
 
     async def send(self, payload: dict) -> None:
@@ -395,6 +400,7 @@ class Session:
             await self.send_error(f"Голос не найден: {voice}")
     
     async def _on_set_translation(self, data: dict) -> None:
+        self.current_translation_config = data
         verify_ssl = data.get("verify_ssl", True)
         auto_fallback = data.get("auto_fallback", False)
         
@@ -421,14 +427,14 @@ class Session:
                     raise ValueError("Для облака нужен https:// (безопасное соединение)")
                 
                 cloud = OpenAITranslationAdapter(
-                    source="en", target="ru", model=model, base_url=base_url, api_key=api_key,
+                    source=self.lang_src, target=self.lang_tgt, model=model, base_url=base_url, api_key=api_key,
                     verify_ssl=verify_ssl,
                     soft_timeout=(3.0, 6.0)  # <--- УВЕЛИЧИВАЕМ ТАЙМАУТ
                 )
                 
                 if auto_fallback:
                     local = OpenAITranslationAdapter(
-                        source="en", target="ru", model=OLLAMA_MODEL, 
+                        source=self.lang_src, target=self.lang_tgt, model=OLLAMA_MODEL, 
                         base_url="http://127.0.0.1:11434/v1", api_key="ollama"
                     )
                     self.pipeline._translator = FallbackTranslationAdapter(cloud, local)
@@ -450,7 +456,7 @@ class Session:
 
             else:
                 self.pipeline._translator = OpenAITranslationAdapter(
-                    source="en", target="ru", model=OLLAMA_MODEL, 
+                    source=self.lang_src, target=self.lang_tgt, model=OLLAMA_MODEL, 
                     base_url="http://127.0.0.1:11434/v1", api_key="ollama"
                 )
                 log.info("Режим: ЛОКАЛЬНО. Модель=%s, URL=http://127.0.0.1:11434/v1", OLLAMA_MODEL)
@@ -579,6 +585,50 @@ class Session:
             await self._on_config(data)
         elif mtype == "set-translation":
             await self._on_set_translation(data)
+        elif mtype == "set-language-mode":
+            mode = data.get("mode", "en-ru")
+            if mode == "ru-en":
+                self.lang_src = "ru"
+                self.lang_tgt = "en"
+            else:
+                self.lang_src = "en"
+                self.lang_tgt = "ru"
+            
+            log.info("Режим языка изменен: %s -> %s", self.lang_src, self.lang_tgt)
+            
+            # Пересоздаем переводчик с новыми языками
+            try:
+                old_translator = self.pipeline._translator
+                cfg = self.current_translation_config
+                
+                if cfg.get("mode") == "cloud":
+                    cloud = OpenAITranslationAdapter(
+                        source=self.lang_src, target=self.lang_tgt, 
+                        model=cfg.get("model"), base_url=cfg.get("base_url"), 
+                        api_key=cfg.get("api_key"), verify_ssl=cfg.get("verify_ssl", True),
+                        soft_timeout=(3.0, 6.0)
+                    )
+                    if cfg.get("auto_fallback"):
+                        local = OpenAITranslationAdapter(
+                            source=self.lang_src, target=self.lang_tgt, model=OLLAMA_MODEL, 
+                            base_url="http://127.0.0.1:11434/v1", api_key="ollama"
+                        )
+                        self.pipeline._translator = FallbackTranslationAdapter(cloud, local)
+                    else:
+                        self.pipeline._translator = cloud
+                else:
+                    self.pipeline._translator = OpenAITranslationAdapter(
+                        source=self.lang_src, target=self.lang_tgt, model=OLLAMA_MODEL, 
+                        base_url="http://127.0.0.1:11434/v1", api_key="ollama"
+                    )
+                
+                # Закрываем старый переводчик в фоне
+                if hasattr(old_translator, "close"):
+                    asyncio.get_running_loop().call_later(10.0, old_translator.close)
+                
+                await self.send({"type": "info", "message": f"Режим языка изменен на {mode}"})
+            except Exception as e:
+                await self.send_error(f"Ошибка смены языка: {e}")        
         elif mtype == "set-glossary":
             self.glossary = data.get("glossary", "").strip()
             log.info("Глоссарий обновлен (символов: %d)", len(self.glossary))
@@ -715,7 +765,7 @@ class Session:
                         w.setframerate(rate)
                         w.writeframes(pcm)
                 
-                    segments = await loop.run_in_executor(self.executor, self.pipeline._asr.transcribe, wav_path)
+                    segments = await loop.run_in_executor(self.executor, self.pipeline._asr.transcribe, wav_path, self.lang_src)
                 
                     # Вычисляем реальное время окончания куска
                     end_sec = start_sec + (len(pcm) / (rate * channels * SAMPLE_WIDTH))
@@ -814,7 +864,7 @@ class Session:
                     try:
                         out_path = out_path.with_suffix(".wav")
                         audio_format = "wav"
-                        await self.xtts_tts.synthesize(translated_text, out_path, scale)
+                        await self.xtts_tts.synthesize(translated_text, out_path, scale, language=self.lang_tgt)
                     except Exception as e:
                         log.warning("XTTS упал: %s. Fallback на Piper.", e)
                         await self.piper_tts.synthesize(translated_text, out_path, scale)

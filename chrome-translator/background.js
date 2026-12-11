@@ -79,7 +79,7 @@ async function ensureOffscreen(captureSource = 'tab') {
   await chrome.offscreen.createDocument({
     url: OFFSCREEN_PATH,
     reasons,
-    justification: 'Захват звука вкладки и системного звука для перевода',
+    justification: 'Захват звука вкладки, системного звука и микрофона для перевода',
   });
 }
 
@@ -101,7 +101,9 @@ async function startTranslation({ tabId, streamId, captureSource = 'tab' }) {
   await setState({ active: true, status: 'starting', detail: '', tabId, captureSource });
 
   try {
-    if (captureSource !== 'screen' && !streamId) throw new Error('Не получен идентификатор источника звука (streamId).');
+    if (captureSource !== 'screen' && captureSource !== 'mic' && !streamId) {
+        throw new Error('Не получен идентификатор источника звука (streamId).');
+    }
     await ensureOffscreen(captureSource);
     const s = await chrome.storage.local.get([
         'xttsVoice', 'voice', 'chunkSeconds', 
@@ -187,6 +189,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         // Из попапа вкладка приходит без streamId: получаем его здесь.
         let streamId = msg.streamId;
         const source = msg.captureSource ?? 'tab';
+        console.info('[bg] start, captureSource =', source);
         if (!streamId && source === 'tab') {
           streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: msg.tabId });
         }
@@ -391,11 +394,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 chrome.tabs.onActivated.addListener(async (activeInfo) => {
   const state = await getState();
   // Если активен захват экрана, не останавливаем перевод при смене вкладок
-  if (state.active && state.captureSource !== 'screen' && state.tabId !== activeInfo.tabId) {
+  if (state.active && state.captureSource === 'tab' && state.tabId !== activeInfo.tabId) {
     const { keepAlive } = await chrome.storage.local.get('keepAlive');
     if (!(keepAlive ?? true)) { // по умолчанию как в попапе: true
       console.log("Смена вкладки: останавливаем перевод.");
       await stopTranslation();
     }
+  }
+});
+// Автоматически останавливаем захват, если пользователь закрыл вкладку, где шел перевод
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const state = await getState();
+  if (state.active && state.tabId === tabId) {
+    console.log("Вкладка закрыта: останавливаем перевод.");
+    await stopTranslation();
   }
 });

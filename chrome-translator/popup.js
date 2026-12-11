@@ -56,9 +56,9 @@ function render(state = { active: false, status: 'idle', detail: '', tabId: null
   if (state.active && !isCurrentTab) {
     statusEl.textContent = 'Работает на другой вкладке';
   } else {
-    const base = (state.status === 'running' && state.captureSource === 'screen')
-      ? 'Работает: слушаю системный звук'
-      : (STATUS_TEXT[state.status] ?? state.status);
+    let base = STATUS_TEXT[state.status] ?? state.status;
+    if (state.status === 'running' && state.captureSource === 'screen') base = 'Работает: слушаю системный звук';
+    if (state.status === 'running' && state.captureSource === 'mic') base = 'Работает: слушаю микрофон (ru → en)';
     statusEl.textContent = [base, state.detail].filter(Boolean).join(' — ');
   }
 }
@@ -149,8 +149,15 @@ showSubs.addEventListener('change', () => {
   chrome.runtime.sendMessage({ target: 'background', type: 'update-sub-settings', show: showSubs.checked, size: subSize.value });
 });
 
-captureSource.addEventListener('change', () => {
+captureSource.addEventListener('change', async () => {
   chrome.storage.local.set({ captureSource: captureSource.value });
+  
+  // Если перевод активен, останавливаем его, чтобы новые настройки вступили в силу
+  const { state } = await chrome.storage.session.get('state');
+  if (state?.active) {
+    await chrome.runtime.sendMessage({ target: 'background', type: 'stop' });
+    render({ active: false, status: 'idle', detail: 'Источник изменён. Нажмите «Включить» заново.' });
+  }
 });
 
 // Замена существующего обработчика размера субтитров на этот:
@@ -204,6 +211,15 @@ keepAlive.addEventListener('change', () => {
   chrome.runtime.sendMessage({ target: 'background', type: 'set-keep-alive', value: keepAlive.checked });
 });
 
+// Состояние разрешения на микрофон для самого расширения: 'granted' | 'prompt' | 'denied'
+async function getMicPermission() {
+  try {
+    return (await navigator.permissions.query({ name: 'microphone' })).state;
+  } catch {
+    return 'prompt';
+  }
+}
+
 // --- Обработчик кнопки "Включить" ---
 startBtn.addEventListener('click', async () => {
   startBtn.disabled = true;
@@ -220,7 +236,25 @@ startBtn.addEventListener('click', async () => {
       glossary: glossaryText.value,
       captureSource: source
     });
-
+    if (source === 'mic') {
+      // Разрешение на микрофон выдаётся расширению (chrome-extension://<id>) один раз.
+      // В попапе запрос показать нельзя (он закрывается при появлении диалога), а в offscreen
+      // диалога нет вообще. Поэтому проверяем состояние здесь, а запрос делаем в отдельной вкладке.
+      const perm = await getMicPermission();
+      if (perm === 'denied') {
+        throw new Error('Доступ к микрофону заблокирован. Разрешите его: chrome://settings/content/microphone (или значок замка в адресной строке страницы разрешения).');
+      }
+      if (perm !== 'granted') {
+        await chrome.tabs.create({ url: chrome.runtime.getURL(`mic-permission.html?tabId=${tab.id}`) });
+        window.close();
+        return;
+      }
+      const resMic = await chrome.runtime.sendMessage({
+        target: 'background', type: 'start', tabId: tab.id, streamId: null, captureSource: 'mic'
+      });
+      if (!resMic?.ok) throw new Error(resMic?.error || 'Не удалось запустить микрофон');
+      return;
+    }
     if (source === 'screen') {
       // Окно выбора экрана забирает фокус и закрывает попап, поэтому выбор делает отдельное окно.
       const helperUrl = chrome.runtime.getURL('screen-capture.html');
@@ -252,7 +286,7 @@ startBtn.addEventListener('click', async () => {
     }
     const res = await chrome.runtime.sendMessage({
       target: 'background', type: 'start', tabId: tab.id, streamId, captureSource: 'tab'
-    });
+    });  // сюда доходит только source === 'tab'
     if (!res?.ok) throw new Error(res?.error || 'Не удалось запустить');
   } catch (err) {
     startBtn.disabled = false;

@@ -32,7 +32,7 @@ const TTS_TAIL_MS = 400;
 let currentTranslation = { mode: 'local' };
 let ctx = null;
 let stream = null;
-let captureMode = 'tab';     // 'tab' | 'screen'
+let captureMode = 'tab';     // 'tab' | 'screen' | 'mic'
 let sessionId = 0;           // метка сессии для конспекта
 let lastLogged = { text: '', at: 0 };
 const loggedKeysSeen = new Set();
@@ -174,7 +174,7 @@ function checkTabTrack(track) {
 }
 
 // Если из источника 8 секунд подряд идёт абсолютная тишина, пишем об этом в статус попапа.
-function startLevelWatch(source) {
+function startLevelWatch(source, isMic = false) {
   stopLevelWatch();
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 1024;
@@ -193,7 +193,9 @@ function startLevelWatch(source) {
     } else if (!heard && !warned && performance.now() - t0 > 8000) {
       warned = true;
       console.warn('[offscreen] Источник отдаёт абсолютную тишину уже 8 секунд.');
-      report('running', 'Из вкладки идёт тишина: звук включён, видео не на паузе?');
+      report('running', isMic
+        ? 'С микрофона идёт тишина: проверьте, что выбран правильный микрофон и он не выключен.'
+        : 'Из вкладки идёт тишина: звук включён, видео не на паузе?');
     }
   }, 500);
 }
@@ -203,7 +205,20 @@ function stopLevelWatch() {
   levelTimer = null;
 }
 
-function describeCaptureError(err, isScreen) {
+function describeCaptureError(err, source) {
+  if (source === 'mic') {
+    switch (err?.name) {
+      case 'NotAllowedError':
+        return 'Нет доступа к микрофону. Выберите «Микрофон» в попапе ещё раз и разрешите доступ на открывшейся странице.';
+      case 'NotFoundError':
+        return 'Микрофон не найден. Подключите устройство ввода.';
+      case 'NotReadableError':
+        return 'Микрофон занят другим приложением.';
+      default:
+        return `Не удалось включить микрофон (${err?.name ?? 'Error'}${err?.message ? ': ' + err.message : ''}).`;
+    }
+  }
+  const isScreen = source === 'screen';
   const what = isScreen ? 'экран' : 'вкладку';
   switch (err?.name) {
     case 'NotAllowedError':
@@ -232,19 +247,41 @@ async function startCapture(streamId, captureSource) {
   if (active) await stopCapture();
 
   const isScreen = captureSource === 'screen';
-  captureMode = isScreen ? 'screen' : 'tab';
+  const isMic = captureSource === 'mic';
+  console.info('[offscreen] startCapture, captureSource =', captureSource);
+  captureMode = isScreen ? 'screen' : (isMic ? 'mic' : 'tab');
   sessionId = Date.now();
 
-  // Вкладка: захват делаем здесь. Экран: stream принадлежит окну screen-capture
-  // (Chrome привязывает его к кадру, вызвавшему выбор экрана), поэтому здесь его открыть нельзя.
-  // Окно само переводит звук в PCM 16 кГц и присылает сюда через BroadcastChannel.
-  if (!isScreen) {
+  if (isMic) {
+    // Захват микрофона
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        },
+        video: false
+      });
+    } catch (err) {
+      console.error('[offscreen] Ошибка getUserMedia (mic):', err);
+      throw new Error(describeCaptureError(err, 'mic'));
+    }
+    if (!stream.getAudioTracks().length) {
+      releaseStream();
+      throw new Error('Микрофон не передаёт аудиодорожку.');
+    }
+  } else if (isScreen) {
+    // Экран: stream открывается в окне screen-capture (через BroadcastChannel)
+    // Здесь мы ничего не запрашиваем.
+  } else {
+    // Захват вкладки
     if (!streamId) throw new Error('Не получен идентификатор источника (streamId).');
     try {
-      stream = await getTabStream(streamId);
+      stream = await getTabStream(streamId); // <--- ВОТ ЭТА СТРОКА БЫЛА ПОТЕРЯНА
     } catch (err) {
-      console.error('[offscreen] Ошибка getUserMedia:', err);
-      throw new Error(describeCaptureError(err, false));
+      console.error('[offscreen] Ошибка getUserMedia (tab):', err);
+      throw new Error(describeCaptureError(err, 'tab'));
     }
     if (!stream.getAudioTracks().length) {
       releaseStream();
@@ -267,7 +304,6 @@ async function startCapture(streamId, captureSource) {
   translationGain.connect(ctx.destination);
 
   if (isScreen) {
-    // Оригинал играет из системы сам: никуда не подключаем (иначе эхо).
     originalGain.gain.value = 0;
     pcmChannel = new BroadcastChannel(PCM_CHANNEL);
     pcmChannel.onmessage = (e) => { if (active) sendChunk(e.data); };
@@ -275,11 +311,15 @@ async function startCapture(streamId, captureSource) {
     await ctx.audioWorklet.addModule('audio-processor.js');
     const source = ctx.createMediaStreamSource(stream);
 
-    // Вкладка: tabCapture глушит звук вкладки, возвращаем его сами.
-    originalGain.gain.value = ORIGINAL_GAIN;
-    source.connect(originalGain).connect(ctx.destination);
+    if (isMic) {
+      // Микрофон: свой голос в динамики не выводим (чтобы не было эха)
+      originalGain.gain.value = 0;
+    } else {
+      // Вкладка: возвращаем звук в динамики
+      originalGain.gain.value = ORIGINAL_GAIN;
+      source.connect(originalGain).connect(ctx.destination);
+    }
 
-    // Ветка для сервера: downmix в моно -> worklet
     workletNode = new AudioWorkletNode(ctx, 'pcm16-processor', {
       channelCount: 1,
       channelCountMode: 'explicit',
@@ -287,8 +327,8 @@ async function startCapture(streamId, captureSource) {
     });
     workletNode.port.onmessage = (e) => sendChunk(e.data);
     source.connect(workletNode);
-    workletNode.connect(ctx.destination); // тихий выход, чтобы нода не «выключилась»
-    startLevelWatch(source);
+    workletNode.connect(ctx.destination);
+    startLevelWatch(source, isMic);
   }
 
   active = true;
@@ -354,6 +394,11 @@ async function connectWs() {
     sock.onopen = () => {
       if (sock !== ws) return;
       reconnectAttempts = 0;
+      
+      // Отправляем команду серверу о выборе языка
+      const mode = captureMode === 'mic' ? 'ru-en' : 'en-ru';
+      sock.send(JSON.stringify({ type: 'set-language-mode', mode: mode }));
+
       sock.send(JSON.stringify({
         type: 'config', format: 'pcm16', sample_rate: TARGET_RATE, channels: 1,
       }));
@@ -366,7 +411,7 @@ async function connectWs() {
       }));
       sock.send(JSON.stringify({ type: 'set-glossary', glossary: currentGlossary }));
       sock.send(JSON.stringify({ type: 'set-tts-engine', engine: currentTtsEngine }));
-	  report('running');
+      report('running');
     };
 
   sock.onmessage = (ev) => {

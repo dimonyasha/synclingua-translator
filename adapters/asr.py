@@ -70,35 +70,34 @@ class FasterWhisperASR(ASRAdapter):
             condition_on_previous_text=False,  # Отключаем "залипание" на предыдущем тексте (повторы)
         )
 
-    def transcribe(self, audio_path: Path) -> list[Segment]:
-        segments_iter, info = self._run(audio_path, language=None)
-
-        if info.duration_after_vad == 0:
-            return []
-
-        if info.language != self._language:
-            if info.language_probability >= self.LANG_CONFIDENCE:
-                log.info("Язык '%s' (%.2f) — пропуск", info.language, info.language_probability)
+    def transcribe(self, audio_path: Path, language: str | None = None) -> list[Segment]:
+        lang = language or self._language
+        
+        # Если это микрофон (ru), мы ДОВЕРЯЕМ этому и не делаем автоопределение,
+        # чтобы Whisper не галлюцинировал на коротких фразах.
+        if lang != "en":
+            segments_iter, info = self._run(audio_path, language=lang)
+        else:
+            # Для вкладки (en) оставляем автоопределение с проверкой
+            segments_iter, info = self._run(audio_path, language=None)
+            if info.duration_after_vad == 0:
                 return []
-            segments_iter, info = self._run(audio_path, language=self._language)
+            if info.language != lang:
+                if info.language_probability >= self.LANG_CONFIDENCE:
+                    log.info("Язык '%s' (%.2f) не совпадает с '%s' — пропуск", info.language, info.language_probability, lang)
+                    return []
+                segments_iter, info = self._run(audio_path, language=lang)
 
         result = []
         for s in segments_iter:
             text = s.text.strip()
             if not text:
                 continue
-            if s.no_speech_prob > 0.6 and s.avg_logprob < -1.0:
-                continue
-            if s.avg_logprob < -1.2 or s.compression_ratio > 2.4:
-                continue
                 
-            if _is_hallucination(text):
-                log.info("Отброшена галлюцинация/междометие: %r", text)
-                continue
-                
-            # Отбрасываем слишком короткие фразы (менее 4 символов, например "Ara.")
+            # Отбрасываем слишком короткие фразы (для английского < 4, для русского < 2)
             clean = re.sub(r'[^\w\s]', '', text).strip()
-            if len(clean) < 4: 
+            min_len = 4 if lang == "en" else 2
+            if len(clean) < min_len: 
                 log.info("Отброшена слишком короткая фраза: %r", text)
                 continue
                 

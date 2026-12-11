@@ -10,8 +10,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from transformers import logging as hf_logging
-hf_logging.set_verbosity_error()
+try:
+    from transformers import logging as hf_logging
+    hf_logging.set_verbosity_error()
+except ImportError:
+    pass # В Lite-версии (без XTTS) библиотеки transformers нет, и это нормально
 
 from TTS.api import TTS
 
@@ -141,21 +144,19 @@ class XTTSAdapter(TTSAdapter):
         return latents
 
     # ------------------------------------------------------------ синтез
-    async def synthesize(self, text: str, output_path: Path, scale: float = 1.0) -> Path:
-        # scale передается из server.py: 0.8 означает "нужно быстрее"
-        return await asyncio.to_thread(self._synthesize_sync, text, output_path, scale)
-    
-    def _synthesize_sync(self, text: str, output_path: Path, scale: float = 1.0) -> Path:
+    async def synthesize(self, text: str, output_path: Path, scale: float = 1.0, language: str = None) -> Path:
+        return await asyncio.to_thread(self._synthesize_sync, text, output_path, scale, language)
+
+    def _synthesize_sync(self, text: str, output_path: Path, scale: float = 1.0, language: str = None) -> Path:
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_wav: Path | None = None
+        target_lang = language or self._language # Если язык не передан, берем дефолтный (ru)
+        
         try:
             if not text.strip():
                 raise ValueError("Пустой текст для синтеза")
 
-            # Базовая скорость 1.1 (чуть бодрее обычной).
-            # Если scale < 1.0 (фраза длинная), ускоряем еще сильнее,
-            # но жестко ограничиваем максимальную скорость до 1.25, чтобы не было "бурундука".
             calculated_speed = 1.1 / scale if scale > 0 else 1.1
             speed = min(1.25, round(calculated_speed, 2))
 
@@ -163,29 +164,35 @@ class XTTSAdapter(TTSAdapter):
                 with self._state_lock:
                     sample = self._speaker_wav  # снимок: смена голоса применится со следующего куска
                 gpt_cond_latent, speaker_embedding = self._get_latents(sample)
+                
+                # Твоя очистка текста (оставляем как было)
                 clean_text = text.strip()
                 clean_text = re.sub(r'([.,!?;])\1+', r'\1', clean_text)
                 clean_text = re.sub(r'\s+', ' ', clean_text).strip()
                 if not clean_text:
                     return output_path
+                    
+                # Твой динамический расчет токенов (оставляем)
                 word_count = len(text.split())
                 max_gen_tokens = max(min(word_count * 50, 500), 150)
+                
+                # Вызов с новым параметром language
                 out = self._model.inference(
                     text=clean_text,
-                    language=self._language,
+                    language=target_lang, # <--- ИСПОЛЬЗУЕМ ЦЕЛЕВОЙ ЯЗЫК (ru или en)
                     gpt_cond_latent=gpt_cond_latent,
                     speaker_embedding=speaker_embedding,
                     speed=speed,
                     enable_text_splitting=True,
-                    # Стабилизирующие параметры без num_beams:
-                    temperature=0.3,       # Было 0.7. Сильно снижает "фантазию"
+                    # ТВОИ СТАБИЛИЗИРУЮЩИЕ ПАРАМЕТРЫ:
+                    temperature=0.3,       
                     repetition_penalty=10.0,
-                    top_p=0.7,             # Было 0.85
-                    top_k=30,              # Было 50
-                    # num_beams=1 — это значение по умолчанию, можно не указывать
-                    max_new_tokens=max_gen_tokens,  # жёсткий лимит
+                    top_p=0.7,             
+                    top_k=30,              
+                    max_new_tokens=max_gen_tokens,  
                     length_penalty=0.8
-)
+                )
+
                 wav_data = out["wav"]
                 if isinstance(wav_data, torch.Tensor):
                     wav_data = wav_data.cpu().numpy()

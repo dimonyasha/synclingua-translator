@@ -3,10 +3,30 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>SyncLingua — Смотрите англоязычные видео с синхронным переводом</title>
+    <title>SyncLingua — синхронный перевод видео, созвонов и вашей речи (расширение для Chrome)</title>
     <meta name="yandex-verification" content="67728ce0d6e82635" />
     <meta name="google-site-verification" content="aZhH52l8gHfA_dCW9RJZDFOG3MZLhqAlXe-VG3cVk1U" />
-    <meta name="description" content="Смотрите любые англоязычные видео с синхронным переводом. Без подписок, сложной настройки и отправки звука в облако. Работает локально.">
+    <meta name="description" content="Расширение для Chrome: синхронный перевод англоязычных видео, Zoom и Google Meet, а также перевод вашего микрофона RU → EN. Без подписок, работает локально, звук не уходит в облако.">
+    <meta name="theme-color" content="#1a1a24">
+    <link rel="canonical" href="https://synclingua.ru/">
+    <meta property="og:type" content="website">
+    <meta property="og:locale" content="ru_RU">
+    <meta property="og:url" content="https://synclingua.ru/">
+    <meta property="og:title" content="SyncLingua — синхронный перевод видео и созвонов в Chrome">
+    <meta property="og:description" content="Смотрите англоязычные видео на русском, переводите Zoom/Meet и говорите по-английски через перевод микрофона. Бесплатно и локально.">
+    <meta name="twitter:card" content="summary">
+    <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "SoftwareApplication",
+      "name": "SyncLingua",
+      "applicationCategory": "BrowserApplication",
+      "operatingSystem": "Windows 10, Windows 11, Chrome",
+      "description": "Синхронный перевод англоязычных видео, созвонов и речи с микрофона. Работает локально.",
+      "url": "https://synclingua.ru/",
+      "offers": { "@type": "Offer", "price": "0", "priceCurrency": "RUB" }
+    }
+    </script>
     
     <!-- Yandex.Metrika counter -->
     <script type="text/javascript">
@@ -50,7 +70,7 @@
             margin-bottom: 50px;
         }
         h1 {
-            font-size: 3em;
+            font-size: clamp(2.2em, 6vw, 3em);
             margin-bottom: 10px;
             background: linear-gradient(90deg, #fff, #7986cb);
             -webkit-background-clip: text;
@@ -101,9 +121,55 @@
             border-radius: 12px;
             border: 1px solid #333;
         }
+        .feature-card {
+            position: relative;
+            transition: transform 0.2s, box-shadow 0.2s;
+        }
+        .feature-card:hover {
+            transform: translateY(-3px);
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+        }
         .feature-card h3 {
             margin-top: 0;
             color: var(--primary);
+        }
+        .badge {
+            position: absolute;
+            top: -10px;
+            right: 14px;
+            background: #26c6da;
+            color: #10131a;
+            font-size: 0.7em;
+            font-weight: 700;
+            letter-spacing: 0.05em;
+            padding: 2px 10px;
+            border-radius: 20px;
+        }
+        .faq {
+            background-color: var(--panel);
+            padding: 30px;
+            border-radius: 12px;
+            margin-bottom: 50px;
+        }
+        .faq h2 { margin-top: 0; }
+        .faq details {
+            border-top: 1px solid #333;
+            padding: 14px 0;
+        }
+        .faq details:first-of-type { border-top: none; }
+        .faq summary {
+            cursor: pointer;
+            font-weight: 600;
+        }
+        .faq summary:hover { color: var(--primary-hover); }
+        .faq details p {
+            margin: 10px 0 0;
+            color: var(--text-muted);
+        }
+        @media (max-width: 600px) {
+            h1 { font-size: 2.2em; }
+            .container { padding: 25px 15px; }
+            .steps, .faq { padding: 20px; }
         }
         .steps {
             background-color: var(--panel);
@@ -159,7 +225,7 @@
             <h1>SyncLingua</h1>
             <p class="subtitle" style="font-size: 1.4em; max-width: 700px; margin: 0 auto 30px;">
                 Смотрите любые англоязычные видео с синхронным переводом.<br>
-                <span style="font-size: 0.8em; color: #aaa;">Без подписок, сложной настройки и отправки аудио в облако. Клонирование голоса, конспекты и перевод любого звука системы!</span>
+                <span style="font-size: 0.8em; color: #aaa;">Без подписок, сложной настройки и отправки аудио в облако. Клонирование голоса, конспекты, перевод любого звука системы и перевод вашего микрофона RU → EN!</span>
             </p>
             <!-- Главная кнопка: Chrome Web Store -->
             <a href="https://chromewebstore.google.com/detail/synclingua-translator/mljjcbcijdfcddidpghgpmpofpikidca" target="_blank" onclick="ym(114243026, 'reachGoal', 'chrome_install'); return true;" class="btn" style="display: inline-flex; align-items: center; justify-content: center; gap: 10px;">
@@ -197,8 +263,8 @@
                 ⚠️ Для работы расширения требуется локальный сервер. Сначала скачайте и установите его, затем добавьте расширение в браузер.
             </p>                   
             <div style="display: flex; gap: 10px; justify-content: center; margin-top: 20px; flex-wrap: wrap;">
-                <a href="https://boosty.to/dimonyasha" class="btn btn-donate" target="_blank" style="margin: 0;">Поддержать проект ❤️</a>
-                <a href="https://t.me/synclingua" class="btn" target="_blank" style="background-color: #2CA5E0; box-shadow: 0 4px 15px rgba(44, 165, 224, 0.4); margin: 0; display: inline-flex; align-items: center;">
+                <a href="https://boosty.to/dimonyasha" onclick="ym(114243026, 'reachGoal', 'donate_click'); return true;" class="btn btn-donate" target="_blank" style="margin: 0;">Поддержать проект ❤️</a>
+                <a href="https://t.me/synclingua" onclick="ym(114243026, 'reachGoal', 'telegram_click'); return true;" class="btn" target="_blank" style="background-color: #2CA5E0; box-shadow: 0 4px 15px rgba(44, 165, 224, 0.4); margin: 0; display: inline-flex; align-items: center;">
                     <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" style="margin-right: 8px;">
                         <path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/>
                     </svg>
@@ -209,6 +275,11 @@
 
 
         <div class="features">
+            <div class="feature-card" style="border-color: #26c6da;">
+                <span class="badge">НОВИНКА</span>
+                <h3>🎤 Перевод микрофона (RU → EN)</h3>
+                <p>Говорите по-русски — SyncLingua переведёт вашу речь на английский в реальном времени. Идеально для созвонов в Zoom, Google Meet и общения с иностранцами. Ваш голос остаётся у вас, в облако уходит только текст.</p>
+            </div>
             <div class="feature-card" style="border-color: var(--primary);">
                 <h3>🎙️ Клонирование голоса (XTTS)</h3>
                 <p>Новинка! Озвучивайте перевод своим голосом или голосом из предустановленного набора. *Требуется видеокарта с 4+ ГБ VRAM.</p>
@@ -271,10 +342,34 @@
             <p><i>* Наслаждайтесь просмотром. Теперь вам не нужно ничего настраивать вручную!</i></p>
         </div>
 
+        <div class="faq">
+            <h2>Частые вопросы</h2>
+            <details>
+                <summary>Это бесплатно?</summary>
+                <p>Да. Никаких подписок: проект с открытым исходным кодом (MIT). Если он вам полезен, можно поддержать автора на Boosty.</p>
+            </details>
+            <details>
+                <summary>Нужна ли мощная видеокарта?</summary>
+                <p>Нет. Для клонирования голоса (XTTS) нужна видеокарта с 4+ ГБ VRAM, но есть Lite-версия (276 МБ), режим «Только субтитры» и облачный перевод для слабых ПК.</p>
+            </details>
+            <details>
+                <summary>Мой звук и голос уходят в интернет?</summary>
+                <p>По умолчанию всё работает на вашем компьютере. Если вы включите облачный перевод, в сеть уходит только текст, а звук остаётся у вас.</p>
+            </details>
+            <details>
+                <summary>Работает ли это в Zoom и Google Meet?</summary>
+                <p>Да. Расширение переводит системный звук приложений, а режим перевода микрофона помогает говорить с собеседником на английском.</p>
+            </details>
+            <details>
+                <summary>На каких системах работает?</summary>
+                <p>Локальный сервер — для Windows 10/11, расширение — для браузера Google Chrome.</p>
+            </details>
+        </div>
+
         <div class="screenshots">
             <img src="screen_transcript.png" class="transcript-img" alt="Умный конспект SyncLingua с переводом и оригиналом">
-            <img src="screen_youtube.png" alt="Работа на YouTube">
-            <img src="screen_popup.png" class="popup-img" alt="Настройки расширения">
+            <img src="screen_youtube.png" loading="lazy" alt="Работа SyncLingua на YouTube: русские субтитры и озвучка">
+            <img src="screen_popup.png" class="popup-img" loading="lazy" alt="Окно настроек расширения SyncLingua">
         </div>
 
         <footer>

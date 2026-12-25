@@ -11,7 +11,7 @@
 const MODE = new URLSearchParams(location.search).get('mode') === 'log' ? 'log' : 'capture';
 const tabId = Number(new URLSearchParams(location.search).get('tabId')) || null;
 
-const PCM_CHANNEL = 'synclingua-pcm';   // тот же, что в offscreen.js
+const PCM_CHANNEL = 'synclingua-pcm:in';   // тот же, что в offscreen.js
 const TARGET_RATE = 16000;
 const CHUNK_MS = 160;
 const START_TIMEOUT_MS = 45000;
@@ -166,7 +166,12 @@ async function run() {
     let res;
     try {
       res = await withTimeout(
-        chrome.runtime.sendMessage({ target: 'background', type: 'start-screen-capture', tabId }),
+        chrome.runtime.sendMessage({
+          target: 'background',
+          type: 'start-screen-capture',
+          tabId,
+          channel: 'in',
+        }),
         START_TIMEOUT_MS,
         'Перевод не запустился за 45 секунд.'
       );
@@ -552,6 +557,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     return false;
   }
   if (msg?.target !== 'transcript-view') return false;
+  console.log('[log] msg', msg.type, msg.entry?.text ?? '');
   if (msg.type === 'add' && msg.entry) addEntry(msg.entry);
   else if (msg.type === 'star') setStar(msg.id, msg.starred, true);
   else if (msg.type === 'clear') { entries = []; ids.clear(); lastSession = null; jumpBtn.hidden = true; render(); }

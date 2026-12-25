@@ -51,14 +51,13 @@ function render(state = { active: false, status: 'idle', detail: '', tabId: null
   stopBtn.disabled = !state.active; 
   
   statusEl.className = state.status === 'error' ? 'error' : '';
-  statusEl.dataset.state = state.active ? 'on' : 'off'; // <--- ДОБАВИТЬ ВОТ ЭТУ СТРОКУ
+  statusEl.dataset.state = state.active ? 'on' : 'off';
   
   if (state.active && !isCurrentTab) {
     statusEl.textContent = 'Работает на другой вкладке';
   } else {
     let base = STATUS_TEXT[state.status] ?? state.status;
     if (state.status === 'running' && state.captureSource === 'screen') base = 'Работает: слушаю системный звук';
-    if (state.status === 'running' && state.captureSource === 'mic') base = 'Работает: слушаю микрофон (ru → en)';
     statusEl.textContent = [base, state.detail].filter(Boolean).join(' — ');
   }
 }
@@ -69,8 +68,12 @@ chrome.storage.local.get(['transVol', 'origVol', 'showSubs', 'subSize', 'subOpac
   document.getElementById('tts-engine').value = savedEngine;
   if (res.voice && [...voiceSelect.options].some((o) => o.value === res.voice)) voiceSelect.value = res.voice;
   updateTtsBlock(savedEngine);
-  // Небольшая задержка, чтобы DOM успел прогрузиться */
-  captureSource.value = res.captureSource ?? 'tab';
+  
+  const savedSource = res.captureSource === 'mic' ? 'tab' : (res.captureSource ?? 'tab');
+  captureSource.value = savedSource;
+  if (res.captureSource === 'mic') {
+    chrome.storage.local.set({ captureSource: 'tab' });
+  }
   autoFallback.checked = res.autoFallback ?? false;
   transVol.value = res.transVol ?? 100;
   origVol.value = res.origVol ?? 100;
@@ -211,15 +214,6 @@ keepAlive.addEventListener('change', () => {
   chrome.runtime.sendMessage({ target: 'background', type: 'set-keep-alive', value: keepAlive.checked });
 });
 
-// Состояние разрешения на микрофон для самого расширения: 'granted' | 'prompt' | 'denied'
-async function getMicPermission() {
-  try {
-    return (await navigator.permissions.query({ name: 'microphone' })).state;
-  } catch {
-    return 'prompt';
-  }
-}
-
 // --- Обработчик кнопки "Включить" ---
 startBtn.addEventListener('click', async () => {
   startBtn.disabled = true;
@@ -227,7 +221,7 @@ startBtn.addEventListener('click', async () => {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab?.id) throw new Error('Не найдена активная вкладка');
 
-    const source = captureSource.value;
+    const source = captureSource.value === 'mic' ? 'tab' : captureSource.value;
 
     // Настройки сохраняем ДО ветвления: в режиме экрана попап закроется сразу после этого.
     await chrome.storage.local.set({
@@ -236,25 +230,7 @@ startBtn.addEventListener('click', async () => {
       glossary: glossaryText.value,
       captureSource: source
     });
-    if (source === 'mic') {
-      // Разрешение на микрофон выдаётся расширению (chrome-extension://<id>) один раз.
-      // В попапе запрос показать нельзя (он закрывается при появлении диалога), а в offscreen
-      // диалога нет вообще. Поэтому проверяем состояние здесь, а запрос делаем в отдельной вкладке.
-      const perm = await getMicPermission();
-      if (perm === 'denied') {
-        throw new Error('Доступ к микрофону заблокирован. Разрешите его: chrome://settings/content/microphone (или значок замка в адресной строке страницы разрешения).');
-      }
-      if (perm !== 'granted') {
-        await chrome.tabs.create({ url: chrome.runtime.getURL(`mic-permission.html?tabId=${tab.id}`) });
-        window.close();
-        return;
-      }
-      const resMic = await chrome.runtime.sendMessage({
-        target: 'background', type: 'start', tabId: tab.id, streamId: null, captureSource: 'mic'
-      });
-      if (!resMic?.ok) throw new Error(resMic?.error || 'Не удалось запустить микрофон');
-      return;
-    }
+
     if (source === 'screen') {
       // Окно выбора экрана забирает фокус и закрывает попап, поэтому выбор делает отдельное окно.
       const helperUrl = chrome.runtime.getURL('screen-capture.html');
@@ -286,7 +262,7 @@ startBtn.addEventListener('click', async () => {
     }
     const res = await chrome.runtime.sendMessage({
       target: 'background', type: 'start', tabId: tab.id, streamId, captureSource: 'tab'
-    });  // сюда доходит только source === 'tab'
+    });
     if (!res?.ok) throw new Error(res?.error || 'Не удалось запустить');
   } catch (err) {
     startBtn.disabled = false;
@@ -373,7 +349,7 @@ async function loadVoices(engine = 'xtts') {
     if (stale()) return;
     // Сервер недоступен
     document.getElementById('server-offline').style.display = 'block';
-	xttsBlock.style.display = 'block';
+    xttsBlock.style.display = 'block';
     piperBlock.style.display = 'none';
     xttsWarning.style.display = 'block';
     xttsWarning.textContent = '⚠️ Сервер недоступен: список голосов не загружен. Запустите server.py.';
@@ -432,7 +408,7 @@ if (voiceSelect) {
 // --- СОХРАНЕНИЕ НАСТРОЕК ОБЛАКА ---
 function saveTranslationSettings() {
   chrome.storage.local.set({
-	transMode: transMode.value,
+    transMode: transMode.value,
     cloudUrl: cloudUrl.value.trim(),
     cloudKey: cloudKey.value.trim(),
     cloudModel: cloudModel.value.trim(),
@@ -445,7 +421,6 @@ transMode.addEventListener('change', () => {
   cloudSettings.style.display = transMode.value === 'cloud' ? 'block' : 'none';
   saveTranslationSettings();
   
-  // ДОБАВИТЬ ЭТО:
   const mode = transMode.value;
   chrome.runtime.sendMessage({
     target: 'background',
@@ -456,7 +431,6 @@ transMode.addEventListener('change', () => {
   });
 });
 
-// ВОТ ЗДЕСЬ ИСПОЛЬЗУЕМ 'input' ВМЕСТО 'change':
 // Сохраняем текстовые поля при вводе
 [cloudUrl, cloudKey, cloudModel].forEach(el => 
   el.addEventListener('input', saveTranslationSettings)
@@ -498,7 +472,7 @@ chrome.runtime.onMessage.addListener((msg) => {
             warningDiv.style.display = 'none';
         }, 5000);
     }
-	if (msg?.target === 'popup' && msg.type === 'srt-data') {
+    if (msg?.target === 'popup' && msg.type === 'srt-data') {
         if (!msg.content) {
             alert('Субтитры пока пусты. Включите перевод и подождите немного.');
             return;
@@ -524,3 +498,172 @@ fetch(`${SERVER_HTTP}/voices`, { cache: 'no-store' })
   .catch(() => {
     document.getElementById('server-offline').style.display = 'block';
   });
+
+// --- OUT channel (микрофон RU→EN) ---
+const outStartBtn = document.getElementById('out-start');
+const outStopBtn  = document.getElementById('out-stop');
+const outStatusEl = document.getElementById('out-status');
+const outVoiceSel = document.getElementById('out-voice-select');
+const micDetails = document.getElementById('mic-details');
+const outSummaryStatus = document.getElementById('out-summary-status');
+const outVol = document.getElementById('out-vol');
+const outVolVal = document.getElementById('out-vol-val');
+
+function renderOut(st) {
+  if (!outStatusEl) return;
+  const active = !!st?.active;
+  const error = st?.status === 'error';
+  const detail = (st?.detail ?? '').trim();
+
+  outStartBtn.disabled = active;
+  outStopBtn.disabled = !active;
+  outStatusEl.dataset.state = active ? 'on' : 'off';
+  outStatusEl.className = 'mic-status' + (error ? ' error' : '');
+
+  const map = {
+    idle: 'Выключено', starting: 'Запуск…', running: 'Работает: перевожу вашу речь',
+    reconnecting: 'Нет связи, переподключение…', error: 'Ошибка',
+  };
+  outStatusEl.textContent = (map[st?.status] ?? st?.status ?? 'Выключено') + (detail ? ` — ${detail}` : '');
+
+  // показываем внутреннюю строку только при ошибке или подробностях
+  const hasDetail = !!detail || error;
+  outStatusEl.style.display = hasDetail ? 'flex' : 'none';
+
+  if (outSummaryStatus) {
+    outSummaryStatus.textContent = error ? 'Ошибка' : (active ? 'Работает' : 'Выключено');
+    outSummaryStatus.className = 'mic-badge' + (error ? ' error' : (active ? ' on' : ''));
+  }
+  if (active && micDetails) micDetails.open = true;
+}
+
+chrome.storage.local.get('shared_settings').then(({ shared_settings }) => {
+  if (micDetails && !shared_settings?.dual_channel_enabled) micDetails.style.display = 'none';
+});
+
+chrome.storage.local.get('channel_out_settings').then(({ channel_out_settings }) => {
+  if (channel_out_settings?.voice && outVoiceSel) outVoiceSel.value = channel_out_settings.voice;
+  const v = Number(channel_out_settings?.transVol ?? 100);
+  if (outVol) outVol.value = v;
+  if (outVolVal) outVolVal.textContent = `${v}%`;
+});
+
+chrome.storage.session.get('channels_state').then(({ channels_state }) => {
+  if (channels_state?.out) renderOut(channels_state.out);
+});
+
+outVoiceSel?.addEventListener('change', () => {
+  chrome.runtime.sendMessage({ target: 'background', type: 'set-voice', channel: 'out', voice: outVoiceSel.value });
+});
+
+outStartBtn?.addEventListener('click', async () => {
+  outStartBtn.disabled = true;
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const perm = await navigator.permissions.query({ name: 'microphone' }).catch(() => ({ state: 'prompt' }));
+    if (perm.state === 'denied') throw new Error('Доступ к микрофону заблокирован (chrome://settings/content/microphone).');
+    if (perm.state !== 'granted') {
+      await chrome.tabs.create({ url: chrome.runtime.getURL(`mic-permission.html?tabId=${tab?.id ?? 0}`) });
+      window.close();
+      return;
+    }
+    const res = await chrome.runtime.sendMessage({
+      target: 'background', type: 'start',
+      channel: 'out', tabId: tab?.id ?? null, captureSource: 'mic'
+    });
+    if (!res?.ok) throw new Error(res?.error || 'Не удалось запустить микрофон');
+  } catch (err) {
+    outStartBtn.disabled = false;
+    renderOut({ active: false, status: 'error', detail: err.message });
+  }
+});
+
+outStopBtn?.addEventListener('click', async () => {
+  outStopBtn.disabled = true;
+  await chrome.runtime.sendMessage({ target: 'background', type: 'stop', channel: 'out' });
+});
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.target === 'popup' && msg.type === 'state-changed') {
+    if (msg.channels?.out) renderOut(msg.channels.out);
+  }
+});
+
+// --- Громкость перевода OUT ---
+function sendOutVolume() {
+  if (!outVol) return;
+  const t = Number(outVol.value);
+  if (outVolVal) outVolVal.textContent = `${t}%`;
+  chrome.runtime.sendMessage({
+    target: 'background',
+    type: 'set-volume',
+    channel: 'out',
+    transVol: t / 100,
+  });
+}
+
+outVol?.addEventListener('input', sendOutVolume);
+
+const echoProtection = document.getElementById('echo-protection');
+const outSubsCheckbox = document.getElementById('out-subs');
+
+chrome.storage.local.get('shared_settings').then(({ shared_settings }) => {
+  if (echoProtection) echoProtection.checked = shared_settings?.echo_protection !== false;
+});
+chrome.storage.local.get('showOutSubs').then(({ showOutSubs: v }) => {
+  if (outSubsCheckbox) outSubsCheckbox.checked = v !== false;
+});
+
+echoProtection?.addEventListener('change', () => {
+  chrome.runtime.sendMessage({
+    target: 'background', type: 'set-echo-protection',
+    enabled: echoProtection.checked,
+  });
+});
+
+outSubsCheckbox?.addEventListener('change', () => {
+  chrome.storage.local.set({ showOutSubs: outSubsCheckbox.checked });
+});
+
+// --- Вывод звука OUT (setSinkId) ---
+const outSinkSel = document.getElementById('out-sink-select');
+
+async function refreshOutputDevices() {
+  if (!outSinkSel) return;
+  const current = outSinkSel.value || 'default';
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const outs = devices.filter((d) => d.kind === 'audiooutput');
+    const opts = [{ value: 'default', label: 'Системное устройство (наушники / динамики)' }];
+    for (const d of outs) {
+      if (!d.deviceId || d.deviceId === 'default' || d.deviceId === 'communications') continue;
+      opts.push({ value: d.deviceId, label: d.label || `Устройство ${d.deviceId.slice(0, 6)}` });
+    }
+    outSinkSel.replaceChildren(...opts.map((o) => new Option(o.label, o.value)));
+    const has = opts.some((o) => o.value === current);
+    outSinkSel.value = has ? current : 'default';
+  } catch (e) {
+    console.warn('[popup] enumerateDevices:', e);
+  }
+}
+
+chrome.storage.local.get('channel_out_settings').then(({ channel_out_settings }) => {
+  const saved = channel_out_settings?.outputSinkId || 'default';
+  if (outSinkSel) outSinkSel.value = saved;
+  refreshOutputDevices().then(() => {
+    if (outSinkSel && saved !== 'default') {
+      if ([...outSinkSel.options].some((o) => o.value === saved)) outSinkSel.value = saved;
+    }
+  });
+});
+
+outSinkSel?.addEventListener('change', () => {
+  const sinkId = outSinkSel.value || 'default';
+  chrome.runtime.sendMessage({
+    target: 'background', type: 'set-output-sink', channel: 'out', sinkId,
+  });
+});
+
+if (navigator.mediaDevices && 'ondevicechange' in navigator.mediaDevices) {
+  navigator.mediaDevices.addEventListener('devicechange', refreshOutputDevices);
+}

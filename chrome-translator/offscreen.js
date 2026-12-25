@@ -1,534 +1,93 @@
-// Offscreen-документ: тут живёт весь звук.
-//
-//   вкладка ─ getUserMedia ─► MediaStreamSource ─┬─► originalGain ─► динамики (оригинал)
-//                                                └─► AudioWorklet (16 кГц PCM16) ─► WebSocket
-//   WebSocket ─► mp3 (base64) ─► decodeAudioData ─► translationGain ─► динамики (перевод)
-
 const WS_URL = 'ws://127.0.0.1:8000/ws/translate';
-const TARGET_RATE = 16000;     // то, что ждёт сервер
-const CHUNK_MS = 160;          // размер чанка: 2560 сэмплов = 5120 байт
-const ORIGINAL_GAIN = 1.0;     // сюда позже добавим приглушение оригинала (ducking)
+const TARGET_RATE = 16000;
+const CHUNK_MS = 160;
+const ORIGINAL_GAIN = 1.0;
 const TRANSLATION_GAIN = 1.0;
-const MAX_BUFFERED = 1_000_000; // если сокет «забит» больше 1 МБ, чанки отбрасываем
+const MAX_BUFFERED = 1_000_000;
 
-// --- НОВЫЕ КОНСТАНТЫ ДЛЯ ПЛАВНОГО ВОСПРОИЗВЕДЕНИЯ ---
-const LEAD = 0.08;            // Запас перед стартом первого куска (сек)
-const PAUSE = 0.06;           // Естественная пауза между кусками
-const FADE = 0.015;           // Плавное появление/затухание (против щелчков)
-const SILENCE_THR = 0.01;     // Порог для обрезки тишины по краям
-const CATCHUP_FROM = 1.5;     // С какого отставания (сек) начинаем ускорять
-const MAX_RATE = 1.25;        // Максимальное ускорение (1.25 = на 25% быстрее)
-const MAX_BACKLOG = 8.0;      // Если отстали на 8 сек — сбрасываем очередь
-const DUCK_LEVEL = 0.15;      // Приглушение оригинала (15% от текущей громкости)
-const DUCK_RELEASE_MS = 350;  // Задержка перед возвратом звука (чтобы не «качало»)
+const LEAD = 0.08;
+const PAUSE = 0.06;
+const FADE = 0.015;
+const SILENCE_THR = 0.01;
+const CATCHUP_FROM = 1.5;
+const MAX_RATE = 1.25;
+const MAX_BACKLOG = 8.0;
+const DUCK_LEVEL = 0.15;
+const DUCK_RELEASE_MS = 350;
 
-// --- Режим «экран»: защита от петли ---
-// Системный звук (loopback) включает всё, что играет Chrome, в том числе озвучку перевода.
-// Если включить флаг, пока играет озвучка, чанки на сервер не отправляются (петля исключена,
-// но речь оригинала в эти моменты тоже не переводится). По умолчанию выключено.
 const SCREEN_GATE_WHILE_TTS = false;
 const TTS_TAIL_MS = 400;
+const ACOUSTIC_TAIL_MS = 400;
 
-let currentTranslation = { mode: 'local' };
-let ctx = null;
-let stream = null;
-let captureMode = 'tab';     // 'tab' | 'screen' | 'mic'
-let sessionId = 0;           // метка сессии для конспекта
-let lastLogged = { text: '', at: 0 };
-const loggedKeysSeen = new Set();
-let pcmChannel = null;       // режим экрана: PCM приходит из окна screen-capture
-const PCM_CHANNEL = 'synclingua-pcm';
-let workletNode = null;
-let levelTimer = null;       // следит, что из источника идёт не нулевой сигнал
-let originalGain = null;
-let translationGain = null;
-let ws = null;
-let preferredVoice = null; // Голос, который выбрал пользователь
-let serverEngine = null;   // 'xtts' или 'piper'
-let serverVoice = null;    // Голос, который сейчас активен на сервере
-let active = false;
-let preferredChunkSeconds = 4.0;
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-let nextPlayTime = 0;          // когда закончится последний запланированный кусок перевода
-let playChain = Promise.resolve(); // сохраняет порядок воспроизведения
-let currentTransVol = 1.0;
-let currentOrigVol = 1.0;
-let currentSubtitleOnly = false;
-let currentGlossary = "";
-let currentTtsEngine = "piper";
-let currentEdgeVoice = "ru-RU-DmitryNeural";
+const acousticPolicy = {
+  mode: 'auto',
+  gateUntilMs: new Map(),
+  setMode(mode) {
+    this.mode = mode === 'off' ? 'off' : 'auto';
+    if (this.mode === 'off') this.gateUntilMs.clear();
+  },
+  extendGate(channel, untilMs) {
+    if (this.mode !== 'auto') return;
+    const cur = this.gateUntilMs.get(channel) || 0;
+    if (untilMs > cur) this.gateUntilMs.set(channel, untilMs);
+  },
+  isGated(channel) {
+    if (this.mode !== 'auto') return false;
+    return performance.now() < (this.gateUntilMs.get(channel) || 0);
+  },
+  clear() { this.gateUntilMs.clear(); }
+};
 
-// ------------------------------------------------------------ связь с background
-function report(status, detail = '') {
-  chrome.runtime
-    .sendMessage({ target: 'background', type: 'status', status, detail })
-    .catch(() => {});
-}
+const PCM_CHANNEL = 'synclingua-pcm:in';
+const ORIGINAL_KEYS = ['original', 'original_text', 'source_text', 'text_original', 'orig', 'transcript', 'src_text', 'text_src'];
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  if (msg?.target !== 'offscreen') return false;
-
-  (async () => {
-    try {
-      if (msg.type === 'start-capture') {
-        preferredVoice = msg.voice ?? null;
-        preferredChunkSeconds = msg.chunkSeconds ?? 4.0;
-        currentTranslation = msg.translation || { mode: 'local' };
-        currentSubtitleOnly = msg.subtitleOnly ?? false;
-        currentGlossary = msg.glossary ?? "";
-        currentTtsEngine = msg.ttsEngine ?? "piper";
-        await startCapture(msg.streamId, msg.captureSource ?? 'tab');
-      }
-      else if (msg.type === 'stop-capture') await stopCapture();
-      else if (msg.type === 'set-voice') {
-        preferredVoice = msg.voice;
-        applyPreferredVoice();
-      }
-      else if (msg.type === 'set-chunk') {
-        preferredChunkSeconds = msg.value;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'set-chunk', value: preferredChunkSeconds }));
-        }
-      }
-      else if (msg.type === 'set-subtitle-only') {
-        currentSubtitleOnly = msg.value;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'set-subtitle-only', value: currentSubtitleOnly }));
-        }
-      }      
-	  else if (msg.type === 'set-glossary') {
-          currentGlossary = msg.glossary;
-          if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'set-glossary', glossary: currentGlossary }));
-          }
-      }
-	  else if (msg.type === 'set-tts-engine') {
-          currentTtsEngine = msg.engine;
-          currentEdgeVoice = msg.voice;
-          if (msg.voice) preferredVoice = msg.voice; // после переподключения вернётся именно этот голос
-          if (ws && ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'set-tts-engine', engine: currentTtsEngine, voice: currentEdgeVoice }));
-          }
-      }
-	  else if (msg.type === 'set-volume') {
-        currentTransVol = msg.transVol;
-        currentOrigVol = msg.origVol;
-        
-        applyOriginalGain(); // Применяем громкость с учетом ducking
-        if (translationGain) {
-            translationGain.gain.setTargetAtTime(currentTransVol, ctx.currentTime, 0.05);
-        }
-      }
-      else if (msg.type === 'set-translation') {
-        currentTranslation = msg; // сохраняем на случай переподключения
-        delete currentTranslation.type;
-        delete currentTranslation.target;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ 
-            type: 'set-translation', 
-            ...currentTranslation 
-          }));
-        }
-      }
-      else if (msg.type === 'request-srt') {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'export-srt' }));
-        }
-      }
-      sendResponse({ ok: true });
-      
-    } catch (err) {
-      console.error('[offscreen]', err);
-      await stopCapture();
-      sendResponse({ ok: false, error: String(err?.message ?? err) });
-    }
-  })();
-  
-  return true;
-});
-
-// ------------------------------------------------------------ захват
-// Вкладка: оставлено ровно как было (работает).
-// Сначала документированная форма с mandatory: она гарантированно привязывается к вкладке.
-// Плоский синтаксис Chrome мог молча «не заметить» и открыть микрофон по умолчанию (без ошибки):
-// отсюда «шип» и тишина на сервере. Плоский оставлен как запасной вариант; ошибки доступа не маскируем.
-async function getTabStream(streamId) {
+function getTabStream(streamId) {
   const src = { chromeMediaSource: 'tab', chromeMediaSourceId: streamId };
-  try {
-    return await navigator.mediaDevices.getUserMedia({ audio: { mandatory: src }, video: false });
-  } catch (err) {
-    if (!['OverconstrainedError', 'TypeError', 'NotFoundError'].includes(err?.name)) throw err;
-    console.warn('[offscreen] mandatory не принят, пробую плоский синтаксис:', err);
-    return navigator.mediaDevices.getUserMedia({ audio: { ...src }, video: false });
-  }
+  return navigator.mediaDevices.getUserMedia({ audio: { mandatory: src }, video: false })
+    .catch((err) => {
+      if (!['OverconstrainedError', 'TypeError', 'NotFoundError'].includes(err?.name)) throw err;
+      return navigator.mediaDevices.getUserMedia({ audio: { ...src }, video: false });
+    });
 }
-
-// Диагностика: если Chrome вместо вкладки открыл микрофон, это видно по deviceId 'default'.
 function checkTabTrack(track) {
   const st = track?.getSettings?.() ?? {};
-  console.info('[offscreen] Дорожка захвата вкладки:', { label: track?.label, deviceId: st.deviceId, sampleRate: st.sampleRate, channelCount: st.channelCount });
   if (st.deviceId === 'default' || st.deviceId === 'communications') {
     throw new Error('Chrome открыл микрофон вместо звука вкладки. Обновите страницу вкладки (F5) и запустите снова.');
   }
 }
-
-// Если из источника 8 секунд подряд идёт абсолютная тишина, пишем об этом в статус попапа.
-function startLevelWatch(source, isMic = false) {
-  stopLevelWatch();
-  const analyser = ctx.createAnalyser();
-  analyser.fftSize = 1024;
-  source.connect(analyser); // выход не подключаем: анализатор работает и так
-  const buf = new Float32Array(analyser.fftSize);
-  const t0 = performance.now();
-  let heard = false, warned = false;
-  levelTimer = setInterval(() => {
-    analyser.getFloatTimeDomainData(buf);
-    let peak = 0;
-    for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > peak) peak = v; }
-    if (peak > 0.0005) {
-      if (!heard) console.info('[offscreen] Звук из источника есть, пик:', peak.toFixed(4));
-      heard = true;
-      if (warned) { warned = false; report('running', ''); }
-    } else if (!heard && !warned && performance.now() - t0 > 8000) {
-      warned = true;
-      console.warn('[offscreen] Источник отдаёт абсолютную тишину уже 8 секунд.');
-      report('running', isMic
-        ? 'С микрофона идёт тишина: проверьте, что выбран правильный микрофон и он не выключен.'
-        : 'Из вкладки идёт тишина: звук включён, видео не на паузе?');
-    }
-  }, 500);
-}
-
-function stopLevelWatch() {
-  clearInterval(levelTimer);
-  levelTimer = null;
-}
-
 function describeCaptureError(err, source) {
   if (source === 'mic') {
     switch (err?.name) {
-      case 'NotAllowedError':
-        return 'Нет доступа к микрофону. Выберите «Микрофон» в попапе ещё раз и разрешите доступ на открывшейся странице.';
-      case 'NotFoundError':
-        return 'Микрофон не найден. Подключите устройство ввода.';
-      case 'NotReadableError':
-        return 'Микрофон занят другим приложением.';
-      default:
-        return `Не удалось включить микрофон (${err?.name ?? 'Error'}${err?.message ? ': ' + err.message : ''}).`;
+      case 'NotAllowedError': return 'Нет доступа к микрофону. Выберите «Микрофон» в попапе ещё раз и разрешите доступ.';
+      case 'NotFoundError': return 'Микрофон не найден.';
+      case 'NotReadableError': return 'Микрофон занят другим приложением.';
+      default: return `Не удалось включить микрофон (${err?.name ?? 'Error'}).`;
     }
   }
   const isScreen = source === 'screen';
   const what = isScreen ? 'экран' : 'вкладку';
   switch (err?.name) {
     case 'NotAllowedError':
-      return isScreen
-        ? `Chrome не дал доступ к захвату (${what}). Выберите источник заново.`
-        : 'Chrome не дал доступ к звуку вкладки. Откройте нужную вкладку, нажмите значок расширения на ней и запустите снова.';
-    case 'AbortError':
-      return `Chrome не смог запустить захват (${what}). Выберите источник заново.`;
-    case 'NotReadableError':
-      return `Источник (${what}) занят или недоступен. Выберите его заново.`;
-    default:
-      return `Не удалось захватить ${what} (${err?.name ?? 'Error'}${err?.message ? ': ' + err.message : ''}).`;
+      return isScreen ? 'Chrome не дал доступ к захвату экрана.' : 'Chrome не дал доступ к звуку вкладки.';
+    case 'AbortError': return `Chrome не смог запустить захват (${what}).`;
+    case 'NotReadableError': return `Источник (${what}) занят или недоступен.`;
+    default: return `Не удалось захватить ${what} (${err?.name ?? 'Error'}).`;
   }
 }
-
-function releaseStream() {
-  if (!stream) return;
-  stream.getTracks().forEach((t) => {
-    t.onended = null;
-    try { t.stop(); } catch { /* ignore */ }
-  });
-  stream = null;
-}
-
-async function startCapture(streamId, captureSource) {
-  if (active) await stopCapture();
-
-  const isScreen = captureSource === 'screen';
-  const isMic = captureSource === 'mic';
-  console.info('[offscreen] startCapture, captureSource =', captureSource);
-  captureMode = isScreen ? 'screen' : (isMic ? 'mic' : 'tab');
-  sessionId = Date.now();
-
-  if (isMic) {
-    // Захват микрофона
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        },
-        video: false
-      });
-    } catch (err) {
-      console.error('[offscreen] Ошибка getUserMedia (mic):', err);
-      throw new Error(describeCaptureError(err, 'mic'));
-    }
-    if (!stream.getAudioTracks().length) {
-      releaseStream();
-      throw new Error('Микрофон не передаёт аудиодорожку.');
-    }
-  } else if (isScreen) {
-    // Экран: stream открывается в окне screen-capture (через BroadcastChannel)
-    // Здесь мы ничего не запрашиваем.
-  } else {
-    // Захват вкладки
-    if (!streamId) throw new Error('Не получен идентификатор источника (streamId).');
-    try {
-      stream = await getTabStream(streamId); // <--- ВОТ ЭТА СТРОКА БЫЛА ПОТЕРЯНА
-    } catch (err) {
-      console.error('[offscreen] Ошибка getUserMedia (tab):', err);
-      throw new Error(describeCaptureError(err, 'tab'));
-    }
-    if (!stream.getAudioTracks().length) {
-      releaseStream();
-      throw new Error('В выбранном источнике нет звука.');
-    }
-    try {
-      checkTabTrack(stream.getAudioTracks()[0]);
-    } catch (err) {
-      releaseStream();
-      throw err;
-    }
+function bytesToBase64(bytes) {
+  let bin = '';
+  const STEP = 0x8000;
+  for (let i = 0; i < bytes.length; i += STEP) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + STEP));
   }
-
-  ctx = new AudioContext(); // родная частота устройства
-  await ctx.resume();
-
-  originalGain = ctx.createGain();
-  translationGain = ctx.createGain();
-  translationGain.gain.value = TRANSLATION_GAIN;
-  translationGain.connect(ctx.destination);
-
-  if (isScreen) {
-    originalGain.gain.value = 0;
-    pcmChannel = new BroadcastChannel(PCM_CHANNEL);
-    pcmChannel.onmessage = (e) => { if (active) sendChunk(e.data); };
-  } else {
-    await ctx.audioWorklet.addModule('audio-processor.js');
-    const source = ctx.createMediaStreamSource(stream);
-
-    if (isMic) {
-      // Микрофон: свой голос в динамики не выводим (чтобы не было эха)
-      originalGain.gain.value = 0;
-    } else {
-      // Вкладка: возвращаем звук в динамики
-      originalGain.gain.value = ORIGINAL_GAIN;
-      source.connect(originalGain).connect(ctx.destination);
-    }
-
-    workletNode = new AudioWorkletNode(ctx, 'pcm16-processor', {
-      channelCount: 1,
-      channelCountMode: 'explicit',
-      processorOptions: { targetRate: TARGET_RATE, chunkMs: CHUNK_MS },
-    });
-    workletNode.port.onmessage = (e) => sendChunk(e.data);
-    source.connect(workletNode);
-    workletNode.connect(ctx.destination);
-    startLevelWatch(source, isMic);
-  }
-
-  active = true;
-  nextPlayTime = 0;
-  reconnectAttempts = 0;
-  connectWs();
+  return btoa(bin);
 }
-
-async function stopCapture() {
-  active = false;
-  clearTimeout(reconnectTimer);
-    // --- НОВОЕ ---
-  clearTimeout(duckTimer);
-  scheduled.clear();
-  ducked = false;
-  // ------------
-  serverEngine = serverVoice = null;
-  if (ws) {
-    ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-    try { ws.close(); } catch { /* ignore */ }
-    ws = null;
-  }
-  if (workletNode) {
-    workletNode.port.onmessage = null;
-    workletNode.disconnect();
-    workletNode = null;
-  }
-  stopLevelWatch();
-  releaseStream(); // звук вкладки возвращается в норму
-  if (pcmChannel) { pcmChannel.onmessage = null; pcmChannel.close(); pcmChannel = null; }
-  if (ctx && ctx.state !== 'closed') await ctx.close().catch(() => {});
-  ctx = originalGain = translationGain = null;
-  playChain = Promise.resolve();
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
 }
-
-// ------------------------------------------------------------ WebSocket
-async function connectWs() {
-    // Запрашиваем токен у сервера перед подключением
-    let token = "";
-    let success = false;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-            const res = await fetch('http://127.0.0.1:8000/auth');
-            const data = await res.json();
-            token = data.token;
-            success = true;
-            break; // Успех, выходим из цикла
-        } catch (e) {
-            console.warn(`[offscreen] Попытка ${attempt} получить токен провалилась: ${e.message}`);
-            if (attempt < 3) await new Promise(r => setTimeout(r, 1000)); // Ждем 1 сек перед повтором
-        }
-    }
-
-    if (!success) {
-        console.error("[offscreen] Не удалось получить токен авторизации после 3 попыток");
-        report('reconnecting', 'Ошибка авторизации');
-        return; 
-    }
-
-    const sock = new WebSocket(`${WS_URL}?token=${token}`);
-    ws = sock;
-    
-    sock.onopen = () => {
-      if (sock !== ws) return;
-      reconnectAttempts = 0;
-      
-      // Отправляем команду серверу о выборе языка
-      const mode = captureMode === 'mic' ? 'ru-en' : 'en-ru';
-      sock.send(JSON.stringify({ type: 'set-language-mode', mode: mode }));
-
-      sock.send(JSON.stringify({
-        type: 'config', format: 'pcm16', sample_rate: TARGET_RATE, channels: 1,
-      }));
-      console.log(`[offscreen] Отправляем subtitle_only = ${currentSubtitleOnly}`);
-      sock.send(JSON.stringify({ type: 'set-subtitle-only', value: currentSubtitleOnly }));
-      sock.send(JSON.stringify({ type: 'set-chunk', value: preferredChunkSeconds }));
-      sock.send(JSON.stringify({ 
-          type: 'set-translation', 
-          ...currentTranslation 
-      }));
-      sock.send(JSON.stringify({ type: 'set-glossary', glossary: currentGlossary }));
-      sock.send(JSON.stringify({ type: 'set-tts-engine', engine: currentTtsEngine }));
-      report('running');
-    };
-
-  sock.onmessage = (ev) => {
-    if (sock === ws) handleServerMessage(ev.data);
-  };
-
-  sock.onerror = () => { /* подробности придут в onclose */ };
-
-  sock.onclose = () => {
-    if (sock !== ws || !active) return;
-    // Экспоненциальная пауза: 1, 2, 4, 8, 10, 10... секунд
-    const delay = Math.min(1000 * 2 ** reconnectAttempts++, 10000);
-    report('reconnecting', `повтор через ${Math.round(delay / 1000)} с`);
-    reconnectTimer = setTimeout(() => active && connectWs(), delay);
-  };
-}
-
-function sendChunk(buffer) {
-  if (!ws || ws.readyState !== WebSocket.OPEN) return; 
-  if (ws.bufferedAmount > MAX_BUFFERED) return;
-  if (SCREEN_GATE_WHILE_TTS && captureMode === 'screen' && ttsIsPlaying()) return;
-  ws.send(buffer); // Отправляем сырые байты, сервер уже умеет их принимать!
-}
-
-// Отправляем голос на сервер, если он изменился
-function applyPreferredVoice() {
-  if (!preferredVoice) return;
-  if (preferredVoice === serverVoice) return;
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
-  
-  // Всегда отправляем set-xtts-voice, сервер обработает его для любого движка
-  ws.send(JSON.stringify({ type: 'set-xtts-voice', voice: preferredVoice }));
-  console.log(`[offscreen] Отправлена смена голоса: ${preferredVoice}`);
-}
-
-function handleServerMessage(raw) {
-  let msg;
-  try {
-    msg = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  switch (msg.type) {
-    case 'audio':
-      logFieldsOnce(msg);
-      // ДОБАВЛЯЕМ .catch(), чтобы ошибка не ломала всю очередь
-      playChain = playChain
-        .then(() => playMp3(msg.data, msg.seq))
-        .catch(err => console.error('[offscreen] Ошибка очереди аудио:', err));
-        
-      if (msg.text) {
-          chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text }).catch(() => {});
-          logPhrase(msg);
-      }
-      break;
-    case 'error':
-      console.warn('[server error]', msg.message);
-      if (msg.fatal) {
-          chrome.runtime.sendMessage({ target: 'background', type: 'fatal-error', detail: msg.message }).catch(() => {});
-      } else {
-          report('running', `Сервер: ${msg.message}`);
-      }
-      break;
-    case 'ready':
-      serverEngine = msg.engine ?? null;
-      serverVoice = msg.voice ?? null;
-      applyPreferredVoice();
-      // Отправляем команду в background, чтобы сбросить LOC при успешном подключении
-      chrome.runtime.sendMessage({ target: 'background', type: 'clear-badge' }).catch(() => {});
-      break;
-    case 'voice_changed':
-      serverVoice = msg.voice;
-      report('running', `Голос: ${msg.voice}`);
-      break;
-    case 'no_speech':
-    case 'subtitle':
-      if (msg.text) {
-          chrome.runtime.sendMessage({ target: 'background', type: 'show-subtitle', text: msg.text }).catch(() => {});
-          if (msg.type === 'subtitle') {
-            logFieldsOnce(msg);
-            logPhrase(msg);
-          }
-      }
-      break;    
-    case 'srt-data':
-        chrome.runtime.sendMessage({ target: 'background', type: 'srt-data', content: msg.content }).catch(() => {});
-        break;
-	case 'info':
-      if (msg.message === "Настройки перевода применены") {
-          // Если это просто смена режима — принудительно гасим бейдж
-          chrome.runtime.sendMessage({ target: 'background', type: 'clear-badge' }).catch(() => {});
-      } else {
-          // Если это сообщение от Fallback (упало/восстановилось) — показываем в попапе и на иконке
-          chrome.runtime.sendMessage({ 
-            target: 'background', 
-            type: 'show-fallback-info', 
-            message: msg.message 
-          }).catch(() => {});
-      }
-      break;
-    default:
-      console.debug('[server]', msg);
-  }
-}
-
-// ------------------------------------------------------------ конспект
-// Каждая фраза уходит в background (он хранит журнал), оттуда её показывает окно «Конспект».
-// Текст оригинала берётся из любого из этих полей сообщения сервера, если сервер его присылает.
-const ORIGINAL_KEYS = ['original', 'original_text', 'source_text', 'text_original', 'orig', 'transcript', 'src_text', 'text_src'];
-
-function logFieldsOnce(msg) {
-  // Один раз на тип сообщения пишем в консоль список полей: видно, есть ли в нём оригинал.
-  if (loggedKeysSeen.has(msg.type)) return;
-  loggedKeysSeen.add(msg.type);
-  console.info(`[offscreen] поля сообщения "${msg.type}":`, Object.keys(msg).filter((k) => k !== 'data').join(', '));
-}
-
 function pickOriginal(msg) {
   for (const k of ORIGINAL_KEYS) {
     if (typeof msg[k] === 'string' && msg[k].trim()) return msg[k].trim();
@@ -536,181 +95,660 @@ function pickOriginal(msg) {
   return '';
 }
 
-function logPhrase(msg) {
-  const text = String(msg.text ?? '').trim();
-  if (!text) return;
-  const now = Date.now();
-  if (text === lastLogged.text && now - lastLogged.at < 2500) return; // дубль (audio + subtitle)
-  lastLogged = { text, at: now };
-
-  const entry = {
-    id: now.toString(36) + Math.random().toString(36).slice(2, 7),
-    t: now,
-    session: sessionId || now,
-    seq: msg.seq ?? null,
-    text,
-    original: pickOriginal(msg),
-    starred: false,
-  };
-  chrome.runtime.sendMessage({ target: 'background', type: 'transcript-add', entry }).catch(() => {});
-}
-
-// ------------------------------------------------------------ воспроизведение
-// --- НОВАЯ ФУНКЦИЯ ДЛЯ ПРИГЛУШЕНИЯ ---
-let scheduled = new Set();
-let ducked = false;
-let duckTimer = null;
-let ttsQuietUntil = 0;
-
-function ttsIsPlaying() {
-  return scheduled.size > 0 || performance.now() < ttsQuietUntil;
-}
-
-function applyOriginalGain() {
-  if (!originalGain || !ctx) return;
-  const target = currentOrigVol * (ducked ? DUCK_LEVEL : 1);
-  originalGain.gain.setTargetAtTime(target, ctx.currentTime, 0.1);
-}
-
-function setDuck(on) {
-  clearTimeout(duckTimer);
-  if (on) {
-    ducked = true;
-    applyOriginalGain();
-  } else {
-    duckTimer = setTimeout(() => {
-      ducked = false;
-      applyOriginalGain();
-    }, DUCK_RELEASE_MS);
+class MicrophoneManager {
+  constructor() { this._stream = null; this._consumers = new Set(); this._pending = null; }
+  async acquire(channel, constraints) {
+    this._consumers.add(channel);
+    if (this._stream && this._stream.getAudioTracks().some((t) => t.readyState === 'live')) return this._stream;
+    if (this._pending) { await this._pending; return this._stream; }
+    this._pending = navigator.mediaDevices.getUserMedia({ audio: constraints, video: false })
+      .then((s) => { this._stream = s; return s; })
+      .finally(() => { this._pending = null; });
+    return this._pending;
   }
-}
-
-function trimSilence(buf) {
-  const d = buf.getChannelData(0);
-  const sampleRate = buf.sampleRate;
-  const SILENCE_THR = 0.01; // Порог тишины
-  const MIN_PAUSE = 0.3;    // Вырезаем паузы дольше 300 мс
-  
-  const minPauseSamples = MIN_PAUSE * sampleRate;
-  const pad = Math.round(0.02 * sampleRate);
-
-  // 1. Находим границы речи (начало и конец)
-  let a = 0, b = d.length - 1;
-  while (a < b && Math.abs(d[a]) < SILENCE_THR) a++;
-  while (b > a && Math.abs(d[b]) < SILENCE_THR) b--;
-  a = Math.max(0, a - pad);
-  b = Math.min(d.length - 1, b + pad);
-
-  // 2. Ищем длинные паузы внутри и склеиваем речь
-  const newLength = b - a + 1;
-  const out = new Float32Array(newLength);
-  let outIdx = 0;
-  let silenceCount = 0;
-  let inSpeech = false;
-
-  for (let i = a; i <= b; i++) {
-    const isSilent = Math.abs(d[i]) < SILENCE_THR;
-
-    if (isSilent) {
-      silenceCount++;
-      // Если пауза превысила лимит, не копируем её (вырезаем)
-      if (silenceCount > minPauseSamples) {
-        inSpeech = false;
-        continue; 
-      }
-    } else {
-      silenceCount = 0;
-      inSpeech = true;
+  release(channel) {
+    this._consumers.delete(channel);
+    if (this._consumers.size === 0 && this._stream) {
+      this._stream.getTracks().forEach((t) => { try { t.stop(); } catch {} });
+      this._stream = null;
     }
-    
-    out[outIdx++] = d[i];
+  }
+}
+const micManager = new MicrophoneManager();
+
+class Channel {
+  constructor(name) {
+    this.name = name;
+    this.generation = 0;
+    this.active = false;
+    this._startToken = 0;
+
+    this.ctx = null;
+    this.stream = null;
+    this.captureMode = 'tab';
+    this.sessionId = 0;
+    this.lastLogged = { text: '', at: 0 };
+    this.loggedKeysSeen = new Set();
+    this.pcmChannel = null;
+    this.workletNode = null;
+    this.levelTimer = null;
+    this.originalGain = null;
+    this.translationGain = null;
+    this.ws = null;
+    this.preferredVoice = null;
+    this.serverEngine = null;
+    this.serverVoice = null;
+    this.preferredChunkSeconds = 4.0;
+    this.reconnectTimer = null;
+    this.reconnectAttempts = 0;
+    this.nextPlayTime = 0;
+    this.playChain = Promise.resolve();
+    this.currentTransVol = 1.0;
+    this.currentOrigVol = 1.0;
+    this.currentSubtitleOnly = false;
+    this.currentGlossary = '';
+    this.currentTtsEngine = 'piper';
+    this.currentEdgeVoice = 'ru-RU-DmitryNeural';
+    this.currentTranslation = { mode: 'local' };
+
+    this.scheduled = new Set();
+    this.ducked = false;
+    this.duckTimer = null;
+    this.ttsQuietUntil = 0;
+
+    this.outputSinkId = null;
+    this._outDest = null;
+    this._outAudio = null;
   }
 
-  // Создаем новый буфер
-  const result = ctx.createBuffer(1, outIdx, sampleRate);
-  result.getChannelData(0).set(out.subarray(0, outIdx));
-
-  return { buffer: result, offset: 0, duration: result.duration };
-}
-
-function dropScheduled() {
-  for (const s of scheduled) { try { s.stop(); } catch {} }
-  scheduled.clear();
-  nextPlayTime = 0;
-}
-
-async function playMp3(b64, seq) {
-  if (!ctx || !active) return;
-  
-  // ДОБАВЛЯЕМ: Принудительно будим аудиоконтекст, если браузер его усыпил
-  if (ctx.state === 'suspended') {
-      try { await ctx.resume(); } catch (e) { console.warn("Не удалось разбудить AudioContext", e); }
+  report(status, detail = '') {
+    chrome.runtime.sendMessage({
+      target: 'background', type: 'status',
+      channel: this.name, generation: this.generation, status, detail,
+    }).catch(() => {});
+  }
+  showSubtitle(text) {
+    chrome.runtime.sendMessage({
+      target: 'background', type: 'show-subtitle',
+      channel: this.name, generation: this.generation, text,
+    }).catch(() => {});
+  }
+  fatalError(detail) {
+    chrome.runtime.sendMessage({
+      target: 'background', type: 'fatal-error',
+      channel: this.name, generation: this.generation, detail,
+    }).catch(() => {});
+  }
+  clearBadge() {
+    chrome.runtime.sendMessage({ target: 'background', type: 'clear-badge' }).catch(() => {});
+  }
+  sendSrtData(content) {
+    chrome.runtime.sendMessage({
+      target: 'background', type: 'srt-data',
+      channel: this.name, generation: this.generation, content,
+    }).catch(() => {});
+  }
+  sendFallbackInfo(message) {
+    chrome.runtime.sendMessage({
+      target: 'background', type: 'show-fallback-info',
+      channel: this.name, generation: this.generation, message,
+    }).catch(() => {});
   }
 
-  let audioBuffer;
-  try {
-    audioBuffer = await ctx.decodeAudioData(base64ToBytes(b64).buffer);
-  } catch (err) {
-    console.error(`[offscreen] decode seq=${seq}`, err);
-    return;
+  async handleMessage(msg) {
+    try {
+      if (msg.type === 'start-capture') {
+        acousticPolicy.setMode(msg.echoProtection === false ? 'off' : 'auto');
+        this.outputSinkId = msg.outputSinkId || null;
+        this.preferredVoice = msg.voice ?? this.preferredVoice;
+        this.preferredChunkSeconds = msg.chunkSeconds ?? 4.0;
+        this.currentTranslation = msg.translation || { mode: 'local' };
+        this.currentSubtitleOnly = msg.subtitleOnly ?? false;
+        this.currentGlossary = msg.glossary ?? '';
+        this.currentTtsEngine = msg.ttsEngine ?? 'piper';
+        try {
+          await this.startCapture(msg.streamId, msg.captureSource ?? 'tab', msg.generation);
+        } catch (err) {
+          await this.stopCapture();
+          throw err;
+        }
+      }
+      else if (msg.type === 'stop-capture') await this.stopCapture();
+      else if (msg.type === 'set-voice') {
+        this.preferredVoice = msg.voice;
+        this.applyPreferredVoice();
+      }
+      else if (msg.type === 'set-chunk') {
+        this.preferredChunkSeconds = msg.value;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'set-chunk', value: this.preferredChunkSeconds }));
+        }
+      }
+      else if (msg.type === 'set-subtitle-only') {
+        this.currentSubtitleOnly = msg.value;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'set-subtitle-only', value: this.currentSubtitleOnly }));
+        }
+      }
+      else if (msg.type === 'set-glossary') {
+        this.currentGlossary = msg.glossary;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'set-glossary', glossary: this.currentGlossary }));
+        }
+      }
+      else if (msg.type === 'set-tts-engine') {
+        this.currentTtsEngine = msg.engine;
+        if (msg.voice) this.preferredVoice = msg.voice;
+        this.currentEdgeVoice = msg.voice;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({
+            type: 'set-tts-engine', engine: this.currentTtsEngine, voice: this.preferredVoice,
+          }));
+        }
+      }
+      else if (msg.type === 'set-volume') {
+        if (msg.transVol !== undefined) this.currentTransVol = msg.transVol;
+        if (msg.origVol !== undefined) this.currentOrigVol = msg.origVol;
+        this.applyOriginalGain();
+        if (this.translationGain && this.ctx) {
+          this.translationGain.gain.setTargetAtTime(this.currentTransVol, this.ctx.currentTime, 0.05);
+        }
+      }
+      else if (msg.type === 'set-output-sink') {
+        this.outputSinkId = msg.sinkId || null;
+        if (this._outAudio) {
+          const target = this.outputSinkId && this.outputSinkId !== 'default' ? this.outputSinkId : '';
+          try {
+            if (target) await this._outAudio.setSinkId(target);
+            else await this._outAudio.setSinkId('');
+            this.report('running', `Вывод: ${target ? 'внешнее устройство' : 'системное'}`);
+          } catch (err) {
+            console.warn('[offscreen:out] setSinkId:', err);
+            this.report('running', `Не удалось переключить устройство: ${err?.message || err}`);
+          }
+        }
+      }
+      else if (msg.type === 'set-translation') {
+        this.currentTranslation = msg;
+        delete this.currentTranslation.type;
+        delete this.currentTranslation.target;
+        delete this.currentTranslation.channel;
+        delete this.currentTranslation.generation;
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'set-translation', ...this.currentTranslation }));
+        }
+      }
+      else if (msg.type === 'request-srt') {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'export-srt' }));
+        }
+      }
+    } catch (err) {
+      console.error(`[offscreen:${this.name}]`, err);
+      throw err;
+    }
   }
-  if (!ctx || !active) return; 
 
-  const now = ctx.currentTime;
-  let backlog = Math.max(0, nextPlayTime - now);
-
-  // Если отстали слишком сильно, сбрасываем накопленное
-  if (backlog > MAX_BACKLOG) {
-    dropScheduled();
-    backlog = 0;
+  startLevelWatch(source, isMic = false) {
+    this.stopLevelWatch();
+    const analyser = this.ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+    const t0 = performance.now();
+    let heard = false, warned = false;
+    this.levelTimer = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let peak = 0;
+      for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > peak) peak = v; }
+      if (peak > 0.0005) {
+        heard = true;
+        if (warned) { warned = false; this.report('running', ''); }
+      } else if (!heard && !warned && performance.now() - t0 > 8000) {
+        warned = true;
+        this.report('running', isMic
+          ? 'С микрофона идёт тишина: проверьте, что выбран правильный микрофон и он не выключен.'
+          : 'Из вкладки идёт тишина: звук включён, видео не на паузе?');
+      }
+    }, 500);
+  }
+  stopLevelWatch() {
+    clearInterval(this.levelTimer);
+    this.levelTimer = null;
+  }
+  releaseStream() {
+    if (!this.stream) return;
+    this.stream.getTracks().forEach((t) => {
+      t.onended = null;
+      try { t.stop(); } catch {}
+    });
+    this.stream = null;
   }
 
-  // Плавное ускорение при отставании
-  const rate = 1.0; // Всегда играем с нормальной скоростью, никакого ускорения
-  const { buffer: trimmedBuffer, offset, duration } = trimSilence(audioBuffer);
-  const realDur = duration / rate;
+  async startCapture(streamId, captureSource, generation) {
+    if (this.active) await this.stopCapture();
+    const startToken = ++this._startToken;
+    this.generation = generation ?? (this.generation + 1);
 
-  const src = ctx.createBufferSource();
-  src.buffer = trimmedBuffer; // используем обрезанный буфер
-  src.playbackRate.value = rate; 
+    const isScreen = captureSource === 'screen';
+    const isMic = captureSource === 'mic';
+    const isOut = this.name === 'out';
 
-  const env = ctx.createGain(); // Огибающая для фейдов
-  src.connect(env).connect(translationGain);
+    if (isOut && !isMic) throw new Error('Канал out поддерживает только микрофон');
 
-  const startAt = backlog > 0 ? nextPlayTime + PAUSE : now + LEAD;
+    this.captureMode = isScreen ? 'screen' : (isMic ? 'mic' : 'tab');
+    this.sessionId = Date.now();
 
-  // Настраиваем плавное появление и затухание
-  env.gain.setValueAtTime(0, startAt);
-  env.gain.linearRampToValueAtTime(1, startAt + FADE);
-  env.gain.setValueAtTime(1, Math.max(startAt + FADE, startAt + realDur - FADE));
-  env.gain.linearRampToValueAtTime(0, startAt + realDur);
+    if (isMic) {
+      try {
+        this.stream = await micManager.acquire(this.name, {
+          echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+        });
+      } catch (err) {
+        throw new Error(describeCaptureError(err, 'mic'));
+      }
+      if (this._startToken !== startToken) {
+        micManager.release(this.name); this.stream = null; return;
+      }
+      if (!this.stream.getAudioTracks().length) {
+        micManager.release(this.name); this.stream = null;
+        throw new Error('Микрофон не передаёт аудиодорожку.');
+      }
+    } else if (!isScreen) {
+      if (!streamId) throw new Error('Не получен идентификатор источника (streamId).');
+      try {
+        this.stream = await getTabStream(streamId);
+      } catch (err) {
+        throw new Error(describeCaptureError(err, 'tab'));
+      }
+      if (this._startToken !== startToken) { this.releaseStream(); return; }
+      if (!this.stream.getAudioTracks().length) { this.releaseStream(); throw new Error('В источнике нет звука.'); }
+      try { checkTabTrack(this.stream.getAudioTracks()[0]); } catch (err) { this.releaseStream(); throw err; }
+    }
 
-  scheduled.add(src);
-  setDuck(true); // Приглушаем оригинал
-  
-  src.onended = () => {
-    scheduled.delete(src);
-    ttsQuietUntil = performance.now() + TTS_TAIL_MS;
-    if (scheduled.size === 0) setDuck(false); // Возвращаем звук, только когда всё доиграло
-  };
+    this.ctx = new AudioContext();
+    await this.ctx.resume();
+    if (this._startToken !== startToken) {
+      await this.ctx.close().catch(() => {});
+      this.ctx = null;
+      if (isMic) { micManager.release(this.name); this.stream = null; } else this.releaseStream();
+      return;
+    }
 
-  src.start(startAt, offset, duration);
-  nextPlayTime = startAt + realDur;
+    this.originalGain = this.ctx.createGain();
+    this.translationGain = this.ctx.createGain();
+    this.translationGain.gain.value = TRANSLATION_GAIN;
+
+    if (this.name === 'out') {
+      // TTS канала out идёт через <audio> с setSinkId (можно направить в виртуальный кабель).
+      this._outDest = this.ctx.createMediaStreamDestination();
+      this.translationGain.connect(this._outDest);
+      this._outAudio = new Audio();
+      this._outAudio.srcObject = this._outDest.stream;
+      this._outAudio.autoplay = true;
+      if (this.outputSinkId && this.outputSinkId !== 'default') {
+        try { await this._outAudio.setSinkId(this.outputSinkId); }
+        catch (err) { console.warn('[offscreen:out] setSinkId на старте не сработал:', err); }
+      }
+      this._outAudio.play().catch((err) => console.warn('[offscreen:out] play():', err));
+    } else {
+      this.translationGain.connect(this.ctx.destination);
+    }
+
+    if (isScreen) {
+      this.originalGain.gain.value = 0;
+      this.pcmChannel = new BroadcastChannel(PCM_CHANNEL);
+      this.pcmChannel.onmessage = (e) => {
+        if (this.active && this._startToken === startToken) this.sendChunk(e.data);
+      };
+    } else {
+      await this.ctx.audioWorklet.addModule('audio-processor.js');
+      const source = this.ctx.createMediaStreamSource(this.stream);
+      if (isMic || isOut) {
+        this.originalGain.gain.value = 0;
+      } else {
+        this.originalGain.gain.value = ORIGINAL_GAIN;
+        source.connect(this.originalGain).connect(this.ctx.destination);
+      }
+      this.workletNode = new AudioWorkletNode(this.ctx, 'pcm16-processor', {
+        channelCount: 1, channelCountMode: 'explicit',
+        processorOptions: { targetRate: TARGET_RATE, chunkMs: CHUNK_MS },
+      });
+      this.workletNode.port.onmessage = (e) => {
+        if (this.active && this._startToken === startToken) this.sendChunk(e.data);
+      };
+      source.connect(this.workletNode);
+      this.workletNode.connect(this.ctx.destination);
+      this.startLevelWatch(source, isMic || isOut);
+    }
+
+    if (this._startToken !== startToken) {
+      await this.stopCapture();
+      return;
+    }
+
+    this.active = true;
+    this.nextPlayTime = 0;
+    this.reconnectAttempts = 0;
+    this.connectWs(startToken);
+  }
+
+  async stopCapture() {
+    const mode = this.captureMode;
+    this._startToken++;
+    this.active = false;
+    clearTimeout(this.reconnectTimer); this.reconnectTimer = null;
+    clearTimeout(this.duckTimer); this.duckTimer = null;
+    this.stopLevelWatch();
+
+    if (this.ws) {
+      const w = this.ws; this.ws = null;
+      w.onopen = w.onmessage = w.onclose = w.onerror = null;
+      try { w.close(); } catch {}
+    }
+    this.dropScheduled();
+
+    if (mode === 'mic') {
+      micManager.release(this.name);
+      this.stream = null;
+    } else {
+      this.releaseStream();
+    }
+    if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      try { this.workletNode.disconnect(); } catch {}
+      this.workletNode = null;
+    }
+    if (this.pcmChannel) {
+      this.pcmChannel.onmessage = null;
+      try { this.pcmChannel.close(); } catch {}
+      this.pcmChannel = null;
+    }
+    if (this.ctx && this.ctx.state !== 'closed') {
+      const c = this.ctx; this.ctx = null;
+      try { await Promise.race([c.close(), new Promise((r) => setTimeout(r, 500))]); } catch {}
+    }
+    this.ctx = null;
+    this.originalGain = null;
+    this.translationGain = null;
+    this.playChain = Promise.resolve();
+    this.nextPlayTime = 0;
+    this.ducked = false;
+    this.scheduled.clear();
+    this.serverEngine = this.serverVoice = null;
+    if (this._outAudio) {
+      try { this._outAudio.pause(); } catch {}
+      this._outAudio.srcObject = null;
+      this._outAudio = null;
+    }
+    this._outDest = null;
+    this.captureMode = 'tab';
+  }
+
+  async connectWs(startToken) {
+    let token = '';
+    let success = false;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      if (!this.active || this._startToken !== startToken) return;
+      try {
+        const res = await fetch('http://127.0.0.1:8000/auth');
+        const data = await res.json();
+        token = data.token; success = true; break;
+      } catch (e) {
+        if (attempt < 3) await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+    if (!success) { this.report('reconnecting', 'Ошибка авторизации'); return; }
+    if (!this.active || this._startToken !== startToken) return;
+
+    const sock = new WebSocket(`${WS_URL}?token=${token}&channel=${this.name}`);
+    this.ws = sock;
+
+    sock.onopen = () => {
+      if (sock !== this.ws || !this.active || this._startToken !== startToken) return;
+      this.reconnectAttempts = 0;
+      if (this.name === 'in') {
+        const mode = this.captureMode === 'mic' ? 'ru-en' : 'en-ru';
+        sock.send(JSON.stringify({ type: 'set-language-mode', mode }));
+      }
+      sock.send(JSON.stringify({ type: 'config', format: 'pcm16', sample_rate: TARGET_RATE, channels: 1 }));
+      sock.send(JSON.stringify({ type: 'set-subtitle-only', value: this.currentSubtitleOnly }));
+      sock.send(JSON.stringify({ type: 'set-chunk', value: this.preferredChunkSeconds }));
+      sock.send(JSON.stringify({ type: 'set-translation', ...this.currentTranslation }));
+      sock.send(JSON.stringify({ type: 'set-glossary', glossary: this.currentGlossary }));
+      sock.send(JSON.stringify({
+        type: 'set-tts-engine',
+        engine: this.currentTtsEngine,
+        voice: (this.name === 'in' && this.captureMode === 'mic') ? undefined : this.preferredVoice,
+      }));
+      this.report('running');
+    };
+
+    sock.onmessage = (ev) => {
+      if (sock === this.ws && this.active) this.handleServerMessage(ev.data);
+    };
+    sock.onerror = () => {};
+
+    sock.onclose = () => {
+      if (sock !== this.ws || !this.active) return;
+      const delay = Math.min(1000 * 2 ** this.reconnectAttempts++, 10000);
+      this.report('reconnecting', `повтор через ${Math.round(delay / 1000)} с`);
+      this.reconnectTimer = setTimeout(() => {
+        if (this.active && this._startToken === startToken) this.connectWs(startToken);
+      }, delay);
+    };
+  }
+
+  sendChunk(buffer) {
+    if (!this.active) return;
+    if (this.name === 'out' && acousticPolicy.isGated('out')) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.ws.bufferedAmount > MAX_BUFFERED) return;
+    if (this.name === 'in' && SCREEN_GATE_WHILE_TTS && this.captureMode === 'screen' && this.ttsIsPlaying()) return;
+    this.ws.send(buffer);
+  }
+
+  applyPreferredVoice() {
+    if (!this.preferredVoice || this.preferredVoice === this.serverVoice) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: 'set-xtts-voice', voice: this.preferredVoice }));
+  }
+
+  handleServerMessage(raw) {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    switch (msg.type) {
+      case 'audio':
+        this.logFieldsOnce(msg);
+        this.playChain = this.playChain
+          .then(() => this.playMp3(msg.data, msg.seq))
+          .catch((err) => console.error(`[offscreen:${this.name}] Ошибка очереди аудио:`, err));
+        if (msg.text) {
+          this.showSubtitle(msg.text);
+          this.logPhrase(msg);
+        }
+        break;
+      case 'error':
+        if (msg.fatal) this.fatalError(msg.message);
+        else this.report('running', `Сервер: ${msg.message}`);
+        break;
+      case 'ready':
+        this.serverEngine = msg.engine ?? null;
+        this.serverVoice = msg.voice ?? null;
+        this.applyPreferredVoice();
+        this.clearBadge();
+        break;
+      case 'voice_changed':
+        this.serverVoice = msg.voice;
+        this.report('running', `Голос: ${msg.voice}`);
+        break;
+      case 'no_speech':
+        break;
+      case 'subtitle':
+        if (msg.text) {
+          this.showSubtitle(msg.text);
+          this.logFieldsOnce(msg);
+          this.logPhrase(msg);
+        }
+        break;
+      case 'srt-data':
+        this.sendSrtData(msg.content);
+        break;
+      case 'info':
+        if (msg.message === 'Настройки перевода применены') this.clearBadge();
+        else this.sendFallbackInfo(msg.message);
+        break;
+      default:
+        console.debug(`[server:${this.name}]`, msg);
+    }
+  }
+
+  logFieldsOnce(msg) {
+    if (this.loggedKeysSeen.has(msg.type)) return;
+    this.loggedKeysSeen.add(msg.type);
+    console.info(`[offscreen:${this.name}] поля "${msg.type}":`, Object.keys(msg).filter((k) => k !== 'data').join(', '));
+  }
+
+  logPhrase(msg) {
+    const text = String(msg.text ?? '').trim();
+    if (!text) return;
+    const now = Date.now();
+    if (text === this.lastLogged.text && now - this.lastLogged.at < 2500) return;
+    this.lastLogged = { text, at: now };
+    const entry = {
+      id: now.toString(36) + Math.random().toString(36).slice(2, 7),
+      t: now,
+      session: this.sessionId || now,
+      seq: msg.seq ?? null,
+      text,
+      original: pickOriginal(msg),
+      starred: false,
+      channel: this.name,
+    };
+    chrome.runtime.sendMessage({
+      target: 'background', type: 'transcript-add',
+      entry, channel: this.name, generation: this.generation,
+    }).catch(() => {});
+  }
+
+  ttsIsPlaying() {
+    return this.scheduled.size > 0 || performance.now() < this.ttsQuietUntil;
+  }
+  applyOriginalGain() {
+    if (!this.originalGain || !this.ctx) return;
+    const target = this.currentOrigVol * (this.ducked ? DUCK_LEVEL : 1);
+    this.originalGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.1);
+  }
+  setDuck(on) {
+    clearTimeout(this.duckTimer);
+    if (on) { this.ducked = true; this.applyOriginalGain(); }
+    else {
+      this.duckTimer = setTimeout(() => {
+        this.ducked = false; this.applyOriginalGain();
+      }, DUCK_RELEASE_MS);
+    }
+  }
+  trimSilence(buf) {
+    const d = buf.getChannelData(0);
+    const sampleRate = buf.sampleRate;
+    const minPauseSamples = 0.3 * sampleRate;
+    const pad = Math.round(0.02 * sampleRate);
+    let a = 0, b = d.length - 1;
+    while (a < b && Math.abs(d[a]) < SILENCE_THR) a++;
+    while (b > a && Math.abs(d[b]) < SILENCE_THR) b--;
+    a = Math.max(0, a - pad); b = Math.min(d.length - 1, b + pad);
+    const out = new Float32Array(b - a + 1);
+    let outIdx = 0, silenceCount = 0;
+    for (let i = a; i <= b; i++) {
+      const isSilent = Math.abs(d[i]) < SILENCE_THR;
+      if (isSilent) {
+        silenceCount++;
+        if (silenceCount > minPauseSamples) continue;
+      } else {
+        silenceCount = 0;
+      }
+      out[outIdx++] = d[i];
+    }
+    const result = this.ctx.createBuffer(1, outIdx, sampleRate);
+    result.getChannelData(0).set(out.subarray(0, outIdx));
+    return { buffer: result, offset: 0, duration: result.duration };
+  }
+  dropScheduled() {
+    for (const s of this.scheduled) { try { s.stop(); } catch {} }
+    this.scheduled.clear();
+    this.nextPlayTime = 0;
+  }
+  async playMp3(b64, seq) {
+    if (!this.ctx || !this.active) return;
+    if (this.ctx.state === 'suspended') {
+      try { await this.ctx.resume(); } catch {}
+    }
+    let audioBuffer;
+    try {
+      audioBuffer = await this.ctx.decodeAudioData(base64ToBytes(b64).buffer);
+    } catch (err) {
+      console.error(`[offscreen:${this.name}] decode seq=${seq}`, err);
+      return;
+    }
+    if (!this.ctx || !this.active) return;
+
+    const now = this.ctx.currentTime;
+    let backlog = Math.max(0, this.nextPlayTime - now);
+    if (backlog > MAX_BACKLOG) { this.dropScheduled(); backlog = 0; }
+
+    const { buffer: trimmedBuffer, offset, duration } = this.trimSilence(audioBuffer);
+    const src = this.ctx.createBufferSource();
+    src.buffer = trimmedBuffer;
+    const env = this.ctx.createGain();
+    src.connect(env).connect(this.translationGain);
+    const startAt = backlog > 0 ? this.nextPlayTime + PAUSE : now + LEAD;
+    env.gain.setValueAtTime(0, startAt);
+    env.gain.linearRampToValueAtTime(1, startAt + FADE);
+    env.gain.setValueAtTime(1, Math.max(startAt + FADE, startAt + duration - FADE));
+    env.gain.linearRampToValueAtTime(0, startAt + duration);
+    this.scheduled.add(src);
+    this.setDuck(true);
+    src.onended = () => {
+      this.scheduled.delete(src);
+      this.ttsQuietUntil = performance.now() + TTS_TAIL_MS;
+      if (this.scheduled.size === 0) this.setDuck(false);
+    };
+    src.start(startAt, offset, duration);
+    this.nextPlayTime = startAt + duration;
+    if (this.name === 'in') {
+      const gateUntil = performance.now() + (startAt - now) * 1000 + duration * 1000 + ACOUSTIC_TAIL_MS;
+      acousticPolicy.extendGate('out', gateUntil);
+    }
+  }
 }
 
-// ------------------------------------------------------------ base64
-function bytesToBase64(bytes) {
-  let bin = '';
-  const STEP = 0x8000; // по кускам, чтобы не упереться в лимит аргументов apply()
-  for (let i = 0; i < bytes.length; i += STEP) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + STEP));
-  }
-  return btoa(bin);
-}
+const channels = { in: new Channel('in'), out: new Channel('out') };
 
-function base64ToBytes(b64) {
-  const bin = atob(b64);
-  const bytes = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return bytes;
-}
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.target !== 'offscreen') return false;
+
+  (async () => {
+    try {
+      if (msg.type === 'stop-all') {
+        acousticPolicy.clear();
+        await Promise.all([channels.in.stopCapture(), channels.out.stopCapture()]);
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'set-echo-protection') {
+        acousticPolicy.setMode(msg.enabled === false ? 'off' : 'auto');
+        sendResponse({ ok: true });
+        return;
+      }
+      const chName = msg.channel === 'out' ? 'out' : 'in';
+      const ch = channels[chName];
+      await ch.handleMessage(msg);
+      sendResponse({ ok: true });
+    } catch (err) {
+      console.error('[offscreen]', err);
+      sendResponse({ ok: false, error: String(err?.message ?? err) });
+    }
+  })();
+
+  return true;
+});

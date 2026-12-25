@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "SyncLingua Translator",
-  "version": "1.9.0",
-  "description": "Синхронный перевод звука вкладки с озвучкой и субтитрами.",
+  "version": "2.0.0",
+  "description": "Синхронный двусторонний перевод звука: вкладка/экран (EN→RU) и микрофон (RU→EN), озвучка и субтитры.",
   "homepage_url": "https://github.com/dimonyasha/synclingua-translator",
   "minimum_chrome_version": "116",
   "permissions": ["tabCapture", "desktopCapture", "tabs", "offscreen", "activeTab", "storage"],

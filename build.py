@@ -1,6 +1,10 @@
 import PyInstaller.__main__
+from PyInstaller.utils.hooks import collect_data_files
 
 APP_NAME = "SyncLingua-Server"
+
+# Собираем все файлы данных для tokenizers, включая метаданные
+tokenizers_datas = collect_data_files('tokenizers')
 
 PyInstaller.__main__.run([
     'server.py',
@@ -10,29 +14,61 @@ PyInstaller.__main__.run([
     '--noconfirm',
     '--clean',
     
-    # Добавляем папки с моделями Argos
-    #'--add-data=argos_models;argos_models',
-    
-    # Явно копируем espeak-ng-data внутрь папки piper (ОБНОВЛЕН ПУТЬ НА .venv_xtts)
     '--add-data=.venv_xtts/Lib/site-packages/piper/espeak-ng-data;piper/espeak-ng-data',
-    
-    # Добавляем сертификаты Минцифры для GigaChat
     '--add-data=certs;certs',
     
-    # Собираем все данные для Piper и Whisper
     '--collect-all=piper',
     '--collect-all=faster_whisper',
     
-    # === НОВОЕ ДЛЯ XTTS ===
+    # === XTTS и зависимости ===
     '--collect-all=TTS',
     '--collect-all=transformers',
+    '--collect-data=transformers',
     '--collect-all=torch',
     '--collect-all=torchaudio',
     '--collect-all=truststore',
-    '--hidden-import=certifi',
-    # ======================
+    '--collect-all=tokenizers',
+    '--collect-all=torchcodec',
+    '--copy-metadata=torchcodec',    
+    
+    # Копирование метаданных (оставляем для надежности)
+    '--copy-metadata=transformers',
+    '--copy-metadata=huggingface-hub',
+    '--copy-metadata=tokenizers',
+    '--copy-metadata=safetensors',
+    '--copy-metadata=torch',
+    '--copy-metadata=torchaudio',
+    '--copy-metadata=regex',
+    '--copy-metadata=requests',
+    '--copy-metadata=tqdm',
+    '--copy-metadata=filelock',
+    '--copy-metadata=packaging',
+    '--copy-metadata=torchcodec',    
 
-    # Скрытые импорты для Uvicorn
+    # Явные скрытые импорты для GPT-2
+    '--hidden-import=transformers.models.gpt2',
+    '--hidden-import=transformers.models.gpt2.modeling_gpt2',
+    '--hidden-import=transformers.models.gpt2.configuration_gpt2',
+    '--hidden-import=transformers.models.gpt2.tokenization_gpt2',
+    '--hidden-import=certifi',
+    '--hidden-import=torchcodec',
+    '--collect-submodules=torchcodec',
+    
+    # Языковые модули TTS (нужны для инициализации XTTS)
+    '--hidden-import=ko_speech_tools',
+    '--hidden-import=ko_speech_tools.data',
+    '--collect-all=ko_speech_tools',
+    
+    '--hidden-import=jamo',
+    '--hidden-import=hangul_romanize',
+    '--hidden-import=gruut',
+    '--hidden-import=pypinyin',
+    '--hidden-import=jieba',
+    '--hidden-import=unidic',    
+    '--hidden-import=torchcodec',
+    '--hidden-import=torchcodec.decoders',
+    
+    # === Uvicorn и переводчики ===
     '--hidden-import=uvicorn.logging',
     '--hidden-import=uvicorn.loops',
     '--hidden-import=uvicorn.loops.auto',

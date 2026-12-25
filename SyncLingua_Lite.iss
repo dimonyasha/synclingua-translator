@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId={{8A2C9E41-7B3F-4E1A-B5D8-9C0F6E2A4D7B}
 AppName=SyncLingua Lite
-AppVersion=1.9.0
+AppVersion=2.0.0
 AppPublisher=Dimonyasha
 AppPublisherURL=https://github.com/dimonyasha/synclingua-translator
 AppSupportURL=https://github.com/dimonyasha/synclingua-translator

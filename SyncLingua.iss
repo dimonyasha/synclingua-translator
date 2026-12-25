@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId={{6F3B8C52-4D1E-4A7B-9C0E-5B2A7D91E3F4}
 AppName=SyncLingua
-AppVersion=1.9.0
+AppVersion=2.0.0
 AppPublisher=Dimonyasha
 AppPublisherURL=https://github.com/dimonyasha/synclingua-translator
 AppSupportURL=https://github.com/dimonyasha/synclingua-translator

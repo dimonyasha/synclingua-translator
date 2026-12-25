@@ -12,17 +12,26 @@
     <meta property="og:type" content="website">
     <meta property="og:locale" content="ru_RU">
     <meta property="og:url" content="https://synclingua.ru/">
-    <meta property="og:title" content="SyncLingua — синхронный перевод видео и созвонов в Chrome">
-    <meta property="og:description" content="Смотрите англоязычные видео на русском, переводите Zoom/Meet и говорите по-английски через перевод микрофона. Бесплатно и локально.">
+    <meta property="og:title" content="SyncLingua — двусторонний синхронный перевод видео, созвонов и вашей речи">
+    <meta property="og:description" content="EN→RU для видео и Zoom, RU→EN для микрофона. Оба канала одновременно, локально и бесплатно. Защита от эха, виртуальный кабель, конспект в Anki.">
     <meta name="twitter:card" content="summary">
     <script type="application/ld+json">
     {
       "@context": "https://schema.org",
       "@type": "SoftwareApplication",
       "name": "SyncLingua",
+      "softwareVersion": "2.0.0",
       "applicationCategory": "BrowserApplication",
       "operatingSystem": "Windows 10, Windows 11, Chrome",
       "description": "Синхронный перевод англоязычных видео, созвонов и речи с микрофона. Работает локально.",
+      "featureList": [
+        "Синхронный перевод видео (EN → RU)",
+        "Двусторонний перевод: микрофон RU → EN",
+        "Вывод перевода микрофона на виртуальный кабель",
+        "Защита от эха",
+        "Клонирование голоса XTTS",
+        "Умный конспект с экспортом в Anki"
+      ],
       "url": "https://synclingua.ru/",
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "RUB" }
     }
@@ -120,8 +129,6 @@
             padding: 25px;
             border-radius: 12px;
             border: 1px solid #333;
-        }
-        .feature-card {
             position: relative;
             transition: transform 0.2s, box-shadow 0.2s;
         }
@@ -198,12 +205,12 @@
         }
         .screenshots img.popup-img {
             max-width: 350px;
-            border-radius: 12px; /* Чуть больше скругление, как у настоящих окон */
-            border: none; /* Убираем серую рамку, чтобы окно парило */
-            box-shadow: 0 15px 35px rgba(0,0,0,0.6); /* Более глубокая и мягкая тень */
+            border-radius: 12px;
+            border: none;
+            box-shadow: 0 15px 35px rgba(0,0,0,0.6);
         }
         .screenshots img.transcript-img {
-            max-width: 450px; /* Уменьшает ширину */
+            max-width: 450px;
             width: 100%;
         }        
         footer {
@@ -223,24 +230,23 @@
     <div class="container">
         <header>
             <h1>SyncLingua</h1>
+            <p style="margin: -4px 0 16px; font-size: 0.85em; color: #8f95b2; letter-spacing: 0.05em;">
+                v2.0.0 · двусторонний перевод · локально · бесплатно
+            </p>
             <p class="subtitle" style="font-size: 1.4em; max-width: 700px; margin: 0 auto 30px;">
                 Смотрите любые англоязычные видео с синхронным переводом.<br>
-                <span style="font-size: 0.8em; color: #aaa;">Без подписок, сложной настройки и отправки аудио в облако. Клонирование голоса, конспекты, перевод любого звука системы и перевод вашего микрофона RU → EN!</span>
+                <span style="font-size: 0.8em; color: #aaa;">
+                    Плюс двусторонний перевод: говорите по-русски в микрофон — SyncLingua отвечает по-английски. Без подписок, без чёрной консоли (лаунчер в трее), звук не уходит в облако.
+                </span>
             </p>
             <!-- Главная кнопка: Chrome Web Store -->
             <a href="https://chromewebstore.google.com/detail/synclingua-translator/mljjcbcijdfcddidpghgpmpofpikidca" target="_blank" onclick="ym(114243026, 'reachGoal', 'chrome_install'); return true;" class="btn" style="display: inline-flex; align-items: center; justify-content: center; gap: 10px;">
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="24" height="24" style="flex-shrink: 0;">
-                    <!-- Красный сектор (верх) -->
                     <path d="M50 50 L50 0 A50 50 0 0 1 93.3 25 Z" fill="#EA4335"/>
-                    <!-- Желтый сектор (низ-право) -->
                     <path d="M50 50 L93.3 25 A50 50 0 0 1 50 100 Z" fill="#FBBC05"/>
-                    <!-- Зеленый сектор (низ-лево) -->
                     <path d="M50 50 L50 100 A50 50 0 0 1 6.7 25 Z" fill="#34A853"/>
-                    <!-- Красный сектор (верх-лево, чтобы закрыть круг) -->
                     <path d="M50 50 L6.7 25 A50 50 0 0 1 50 0 Z" fill="#EA4335"/>
-                    <!-- Белое кольцо -->
                     <circle cx="50" cy="50" r="26" fill="#fff"/>
-                    <!-- Синий центр -->
                     <circle cx="50" cy="50" r="20" fill="#4285F4"/>
                 </svg>
                 Установить расширение (Chrome)
@@ -250,13 +256,13 @@
             
             <!-- Вторая кнопка: Скачать сервер -->
             <a href="https://github.com/dimonyasha/synclingua-translator/releases/latest" onclick="ym(114243026, 'reachGoal', 'download_click'); return true;" class="btn btn-donate" style="margin-top: 15px; display: inline-block;">
-                ⬇️ Скачать сервер (Windows 10/11)
+                ⬇️ Скачать Full-версию (~2 ГБ, Windows 10/11, с XTTS)
             </a>
             
-            <!-- ДОБАВЛЯЕМ ССЫЛКУ НА LITE -->
+            <!-- ССЫЛКА НА LITE -->
             <div style="margin-top: 10px; font-size: 0.9em; color: #888;">
                 Нет мощной видеокарты NVIDIA? <br>
-                <a href="https://github.com/dimonyasha/synclingua-translator/releases/latest" target="_blank" style="color: var(--primary); text-decoration: underline;">Скачайте Lite-версию (267 МБ)</a>
+                <a href="https://github.com/dimonyasha/synclingua-translator/releases/latest" target="_blank" style="color: var(--primary); text-decoration: underline;">Скачайте Lite-версию (~300 МБ)</a>
             </div>
             
             <p style="font-size: 0.9em; color: #888; margin-top: 20px;">
@@ -277,12 +283,25 @@
         <div class="features">
             <div class="feature-card" style="border-color: #26c6da;">
                 <span class="badge">НОВИНКА</span>
-                <h3>🎤 Перевод микрофона (RU → EN)</h3>
-                <p>Говорите по-русски — SyncLingua переведёт вашу речь на английский в реальном времени. Идеально для созвонов в Zoom, Google Meet и общения с иностранцами. Ваш голос остаётся у вас, в облако уходит только текст.</p>
+                <h3>🎤 Двусторонний перевод (RU ↔ EN)</h3>
+                <p>Говорите по-русски в микрофон — SyncLingua переведёт вашу речь на английский и озвучит её. При этом входящий звук (вкладка или созвон) продолжает переводиться на русский. Оба канала работают одновременно и независимо.</p>
+            </div>
+            <div class="feature-card" style="border-color: #ef5350;">
+                <span class="badge" style="background: #ef5350; color: #fff;">NEW</span>
+                <h3>🎧 Вывод перевода в созвон</h3>
+                <p>Установите виртуальный кабель (VB-Cable, BlackHole, VoiceMeeter) и выберите его в настройках — собеседник в Zoom, Discord или Mumble услышит ваш английский голос. Для наушников — режим полного дуплекса.</p>
+            </div>
+            <div class="feature-card" style="border-color: #ffa726;">
+                <h3>🔇 Защита от эха</h3>
+                <p>Пока играет русская озвучка собеседника, микрофон временно глушится, чтобы ваш перевод не попал обратно в систему. Отключается одной галочкой, если вы в наушниках.</p>
+            </div>
+            <div class="feature-card" style="border-color: #43a661;">
+                <h3>🚀 Лаунчер в трее</h3>
+                <p>Чёрной консоли больше нет. Сервер запускается в фоне через иконку рядом с часами: «Открыть окно», «Как установить расширение», «Открыть папку с голосами», «Выход».</p>
             </div>
             <div class="feature-card" style="border-color: var(--primary);">
                 <h3>🎙️ Клонирование голоса (XTTS)</h3>
-                <p>Новинка! Озвучивайте перевод своим голосом или голосом из предустановленного набора. *Требуется видеокарта с 4+ ГБ VRAM.</p>
+                <p>Озвучивайте перевод своим голосом или голосом из предустановленного набора. *Требуется видеокарта с 4+ ГБ VRAM.</p>
             </div>		
             <div class="feature-card" style="border-color: #ffa726;">
                 <h3>🖥️ Захват системного звука</h3>
@@ -333,11 +352,13 @@
         <div class="steps">
             <h2>Как установить?</h2>
             <ol>
-                <li><b>Скачайте установщик</b> по кнопке выше и запустите его. (Full-версия весит 1.85 ГБ, Lite-версия без клонирования голоса — 276 МБ).</li>
+                <li><b>Скачайте установщик</b> по кнопке выше и запустите его. (Full-версия ~2 ГБ с XTTS, Lite-версия ~300 МБ — Piper RU/EN без клонирования голоса).</li>
                 <li><b>Подождите пару минут.</b> Встроенный помощник (Setup Assistant) автоматически скачает и установит все необходимые нейросети (Ollama и модели).</li>
+                <li><b>Запустите SyncLingua.</b> Приложение откроет небольшое окно и свернётся в системный трей (иконка рядом с часами). Чёрной консоли больше нет — сервер работает в фоне.</li>
                 <li><b>Установите расширение в Chrome.</b> Перейдите в <a href="https://chromewebstore.google.com/detail/synclingua-translator/mljjcbcijdfcddidpghgpmpofpikidca" target="_blank" style="color: var(--primary); text-decoration: underline;">Chrome Web Store</a> и нажмите «Установить».</li>
                 <li>Откройте видео на YouTube/Twitch (или запустите Zoom) и нажмите <b>«Включить перевод»</b>!</li>
-                <li>Для перевода звука программ (Zoom/Meet) выберите «Весь экран / приложение» в настройках расширения и не забудьте поставить галочку «Поделиться системным звуком» в окне Chrome.</li>
+                <li><b>Хотите говорить по-русски?</b> В попапе раскройте блок «Мой микрофон (RU → EN)» и нажмите «Включить микрофон». При первом запуске разрешите доступ — и говорите.</li>
+                <li>Для перевода звука программ (Zoom/Meet) выберите «Весь экран / приложение» и не забудьте галочку «Поделиться системным звуком» в окне Chrome.</li>
             </ol>
             <p><i>* Наслаждайтесь просмотром. Теперь вам не нужно ничего настраивать вручную!</i></p>
         </div>
@@ -350,7 +371,7 @@
             </details>
             <details>
                 <summary>Нужна ли мощная видеокарта?</summary>
-                <p>Нет. Для клонирования голоса (XTTS) нужна видеокарта с 4+ ГБ VRAM, но есть Lite-версия (276 МБ), режим «Только субтитры» и облачный перевод для слабых ПК.</p>
+                <p>Нет. Для клонирования голоса (XTTS) нужна видеокарта с 4+ ГБ VRAM, но есть Lite-версия (~300 МБ), режим «Только субтитры» и облачный перевод для слабых ПК.</p>
             </details>
             <details>
                 <summary>Мой звук и голос уходят в интернет?</summary>
@@ -364,16 +385,25 @@
                 <summary>На каких системах работает?</summary>
                 <p>Локальный сервер — для Windows 10/11, расширение — для браузера Google Chrome.</p>
             </details>
+            <details>
+                <summary>Как переводить свою речь в Zoom / Discord?</summary>
+                <p>В попапе раскройте «Мой микрофон (RU → EN)» → «Включить микрофон». Чтобы собеседник слышал именно английский перевод, установите виртуальный кабель (VB-Cable / BlackHole / VoiceMeeter), выберите его в поле «Куда выводить перевод моей речи?» и укажите этот же кабель как микрофон в Zoom/Discord. Если просто хотите слышать себя — оставьте «Системное устройство».</p>
+            </details>
+            <details>
+                <summary>Микрофон молчит, пока говорит собеседник — это баг?</summary>
+                <p>Нет, это «Защита от эха»: пока играет русская озвучка входящего звука, микрофон временно глушится, чтобы не переводить её обратно. Если вы в наушниках — снимите галочку «Защита от эха (динамики)» в блоке «Мой микрофон».</p>
+            </details>
         </div>
 
         <div class="screenshots">
             <img src="screen_transcript.png" class="transcript-img" alt="Умный конспект SyncLingua с переводом и оригиналом">
             <img src="screen_youtube.png" loading="lazy" alt="Работа SyncLingua на YouTube: русские субтитры и озвучка">
             <img src="screen_popup.png" class="popup-img" loading="lazy" alt="Окно настроек расширения SyncLingua">
+            <img src="screen_mic.png" class="popup-img" loading="lazy" alt="Блок «Мой микрофон (RU → EN)» в SyncLingua">
         </div>
 
         <footer>
-            <p>Проект с открытым исходным кодом (MIT). <br>
+            <p>Проект с открытым исходным кодом (MIT) · v2.0.0<br>
             <a href="https://github.com/dimonyasha/synclingua-translator">GitHub</a> • 
             <a href="https://t.me/synclingua">Telegram</a> • 
             <a href="https://github.com/dimonyasha/synclingua-translator/blob/main/PRIVACY.md">Политика конфиденциальности</a></p>
